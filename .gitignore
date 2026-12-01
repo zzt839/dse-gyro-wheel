@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 构建产物
+build/
+*.spec
+
+# 打包输出：只保留当前版本的 exe，旧版本不入库
+dist/*
+!dist/DSE-Wheel.exe
+
+# 第三方安装包（vJoy 请从官方 SourceForge 下载）
+vJoySetup.exe
+
+# 历史草稿与旧架构（保留在本地，不入库）
+_old/
+
+# 运行时产生的数据
+config.json
+live.csv
+*.log

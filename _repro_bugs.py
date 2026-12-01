@@ -1,0 +1,220 @@
+"""复现用户报告的 bug（修复后回归验证）：
+  1) 标定后读数不对（只标 0° + +90° 两点，README 说应能正常工作）
+  2) 莫名其妙加一圈（标定零位前 raw 已累积 / 标 +90 时多转了整圈 /
+     ±180 重力角跳变 / 坏帧尖峰）
+用合成数据，无硬件依赖。
+
+修复后的正确行为：
+  显示角 = (raw − raw_zero) × (90/Δraw)，纯积分、带符号、无重力角参与。
+"""
+import math
+import random
+
+from app import Steering, GYRO_SCALE, _cross, _norm, _dot
+
+TRUE_AXIS = _norm((0.15, 1.0, -0.12))
+G0 = _norm((-0.20, 0.46, -0.86))
+
+
+def grav(deg):
+    th = math.radians(deg)
+    c, s = math.cos(th), math.sin(th)
+    cg = _cross(TRUE_AXIS, G0)
+    nd = _dot(TRUE_AXIS, G0)
+    return tuple(G0[i] * c + cg[i] * s + TRUE_AXIS[i] * nd * (1 - c)
+                 for i in range(3))
+
+
+def feed(e, deg, rate, t, noise=40, gyro_noise=0):
+    g = grav(deg)
+    a = [int(8192 * g[i] + random.gauss(0, noise)) for i in range(3)]
+    w = [int(rate * GYRO_SCALE * TRUE_AXIS[i] + random.gauss(0, gyro_noise))
+         for i in range(3)]
+    e.update(w[0], w[1], w[2], a[0], a[1], a[2], t)
+    return t + 0.001
+
+
+def goto(e, t, d0, d1, speed=120.0, hold=300):
+    sec = max(0.001, abs(d1 - d0) / speed)
+    n = max(1, int(sec * 1000))
+    for i in range(n):
+        t = feed(e, d0 + (d1 - d0) * i / n, (d1 - d0) / sec, t)
+    for _ in range(hold):
+        t = feed(e, d1, 0.0, t)
+    return t
+
+
+def bias(e, t, n=140):
+    for _ in range(n):
+        t = feed(e, 0, 0.0, t)
+    return t
+
+
+print("=" * 70)
+print("场景 A：只标 0° + +90° 两点（README 第 16 行声称可正常工作）")
+print("=" * 70)
+random.seed(7)
+e = Steering()
+e.set_weights(0.2, 1.0, 0.2)          # 默认权重，与真轴略有偏差
+t = bias(e, 0.0)
+e.mark_zero()
+t = goto(e, t, 0, 90)
+e.mark_plus90()
+print("  scale       = %+0.4f（带符号）" % e.scale)
+t = goto(e, t, 90, 0)
+mx = 0.0
+cur = 0.0
+for tgt in (90, 180, 270, 0, -90, -180, 0):
+    t = goto(e, t, cur, tgt)
+    cur = tgt
+    err = abs(e.angle() - tgt)
+    mx = max(mx, err)
+    print("  目标 %+4d°  实测 %+9.2f°  误差 %7.2f°  turns=%d"
+          % (tgt, e.angle(), err, e.turns))
+print("  >>> 场景 A 最大误差: %.2f°\n" % mx)
+
+
+print("=" * 70)
+print("场景 B：标定 0° 前先转整圈（raw 已累积 360 的倍数）")
+print("       旧版此处 turns 被顶成 ±1，读数凭空 +360°")
+print("=" * 70)
+for pre in (0, 360, 720, -360):
+    random.seed(11)
+    e = Steering()
+    e.set_weights(*TRUE_AXIS)
+    t = bias(e, 0.0)
+    if pre:
+        t = goto(e, t, 0, pre, hold=50)
+        t = goto(e, t, pre, 0, hold=50)   # 回到 0° 物理位置再标零
+    e.mark_zero()
+    t = goto(e, t, 0, 90)
+    e.mark_plus90()
+    t = goto(e, t, 90, 0, hold=400)
+    print("  标定前累计 raw=%+8.2f  回到 0° 后读数=%+9.2f°  turns=%+d"
+          % (e.raw_zero, e.angle(), e.turns))
+
+print()
+print("=" * 70)
+print("场景 B2：标 +90° 时手滑多转了一整圈（Δraw = 450 而不是 90）")
+print("       新行为：量程比例被拒绝（防错误齿轮比），span_overshoot 提醒")
+print("=" * 70)
+random.seed(13)
+e = Steering()
+e.set_weights(0.2, 1.0, 0.2)
+t = bias(e, 0.0)
+e.mark_zero()
+t = goto(e, t, 0, 450)                 # 一圈 + 90°
+e.mark_plus90()
+print("  scale = %+0.4f（应保持 1.0 未更新）  spans_ok = %d（应 0）"
+      % (e.scale, e.valid_spans))
+print("  span_overshoot = %s（应 True）" % e.span_overshoot)
+t = goto(e, t, 450, 450, hold=300)
+print("  停在标记点读数 = %+.2f°（≈ 物理角 428，未产生 4.7× 错误齿轮比）"
+      % e.angle())
+t = goto(e, t, 450, 0, hold=300)
+print("  回到 0° 读数 = %+.2f°（应 ≈ 0）\n" % e.angle())
+
+
+print("=" * 70)
+print("场景 C：多圈往返，看圈数是否稳定（真轴 + 三点标定）")
+print("=" * 70)
+random.seed(3)
+e = Steering()
+e.set_weights(*TRUE_AXIS)
+t = bias(e, 0.0)
+e.mark_zero()
+t = goto(e, t, 0, 90)
+e.mark_plus90()
+t = goto(e, t, 90, 0)
+t = goto(e, t, 0, -90)
+e.mark_minus90()
+t = goto(e, t, -90, 0)
+mx = 0.0
+cur = 0.0
+for tgt in (90, 270, 450, 720, 450, 0, -270, -450, 0):
+    t = goto(e, t, cur, tgt)
+    cur = tgt
+    err = abs(e.angle() - tgt)
+    mx = max(mx, err)
+    print("  目标 %+5d°  实测 %+9.2f°  误差 %6.2f°  turns=%+d"
+          % (tgt, e.angle(), err, e.turns))
+print("  >>> 场景 C 最大误差: %.2f°\n" % mx)
+
+
+print("=" * 70)
+print("场景 D：转轴权重与真实轴反向（旧版 abs(scale) 丢符号导致发散）")
+print("=" * 70)
+random.seed(5)
+e = Steering()
+e.set_weights(*(-TRUE_AXIS[0], -TRUE_AXIS[1], -TRUE_AXIS[2]))
+t = bias(e, 0.0)
+e.mark_zero()
+t = goto(e, t, 0, 90)
+e.mark_plus90()
+t = goto(e, t, 90, 0)                  # 先回 0°，再开始扫描
+print("  scale = %+0.4f（应为负）" % e.scale)
+mx = 0.0
+cur = 0.0
+for tgt in (90, 270, 0, -90, -270, 0):
+    t = goto(e, t, cur, tgt)
+    cur = tgt
+    err = abs(e.angle() - tgt)
+    mx = max(mx, err)
+    print("  目标 %+5d°  实测 %+9.2f°  误差 %6.2f°  turns=%+d"
+          % (tgt, e.angle(), err, e.turns))
+print("  >>> 场景 D 最大误差: %.2f°\n" % mx)
+
+
+print("=" * 70)
+print("场景 E：单帧坏数据（USB 毛刺，角速度 100000°/s 一帧）")
+print("=" * 70)
+random.seed(9)
+e = Steering()
+e.set_weights(*TRUE_AXIS)
+t = bias(e, 0.0)
+e.mark_zero()
+t = goto(e, t, 0, 90)
+e.mark_plus90()
+t = goto(e, t, 90, 0, hold=100)
+before = e.angle()
+# 注入一帧角速度 100000°/s（约 102400000 LSB）
+t = feed(e, 0, 100000.0, t)
+t = feed(e, 0, 0.0, t)
+for _ in range(100):
+    t = feed(e, 0, 0.0, t)
+after = e.angle()
+print("  注入前 %+.2f°  注入后 %+.2f°  跳变 %+.2f°（应 ≈ 0）"
+      % (before, after, after - before))
+
+
+print("=" * 70)
+print("场景 F：程序启动时手柄正在被挥动（零偏被运动污染的复现）")
+print("       旧版把运动记成零偏 → 之后角度恒速虚涨（实测 +70°/s）")
+print("=" * 70)
+random.seed(21)
+e = Steering()
+e.set_weights(*TRUE_AXIS)
+t = 0.0
+# 前 200 帧持续运动 300°/s（旧版会在第 120 帧完成「污染校准」）
+for i in range(200):
+    t = feed(e, 30.0 * math.sin(i * 0.05), 300.0, t)
+print("  运动中完成校准? %s（应为 False —— 运动帧被跳过）" % e.calibrated)
+# 拿稳 0.5 秒 → 应完成校准
+for _ in range(500):
+    t = feed(e, 0, 0.0, t)
+print("  静止后完成校准? %s（应为 True）" % e.calibrated)
+# 静止 2 秒，角度必须保持 ≈ 0（旧版此处会虚涨）
+e.mark_zero()
+for _ in range(2000):
+    t = feed(e, 0, 0.0, t)
+print("  静止 2 秒后角度 = %+.4f°（应 ≈ 0；旧版约 +140°）" % e.angle())
+print("  rate = %+.4f°/s（应 ≈ 0）" % e.rate)
+
+print()
+print("=" * 70)
+print("场景 G：旧配置脏 scale（64.15 / -68）加载防护")
+print("=" * 70)
+from app import SCALE_MIN, SCALE_MAX
+for bad in (64.15, -68.0, 0.0, 1.05, -1.0):
+    ok = SCALE_MIN <= abs(bad) <= SCALE_MAX
+    print("  scale=%+7.2f → %s" % (bad, "接受" if ok else "拒绝，回退 1.0"))
