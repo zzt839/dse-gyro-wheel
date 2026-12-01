@@ -13,9 +13,6 @@ build/
 dist/*
 !dist/DSE-Wheel.exe
 
-# 第三方安装包（vJoy 请从官方 SourceForge 下载）
-vJoySetup.exe
-
 # 历史草稿与旧架构（保留在本地，不入库）
 _old/
 
