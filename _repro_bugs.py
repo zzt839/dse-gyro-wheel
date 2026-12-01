@@ -297,3 +297,49 @@ for _ in range(10000):
 print("  0.5°/s 持续 10 秒读数 = %+.2f°（理论 5；被冻结则 ≈ 0）"
       % e3.angle())
 print("  still = %s（应为 True）" % e3.still)
+
+
+print()
+print("=" * 70)
+print("场景 L：用户在物理 100° 处按了「+90°」（手感估角偏差 10°）")
+print("       重力测实际转角 → 量程当场就正确，不必再靠后续校正")
+print("=" * 70)
+random.seed(41)
+e4 = Steering()
+e4.set_weights(0.2, 1.0, 0.2)
+t4 = bias(e4, 0.0)
+e4.mark_zero()
+t4 = goto(e4, t4, 0, 100, hold=600)      # 用户以为转了 90°，其实 100°
+e4.mark_plus90()
+print("  标定后 scale = %+.4f（正确值应 ≈ %+.4f）" % (e4.scale, 1 / 0.9506))
+print("  重力测得实际转角 = %+.2f°（应 ≈ 100）" % (e4.theta_plus or 0.0))
+print("  物理 100° 处读数 = %+.2f°（应 ≈ 100）" % e4.angle())
+ok_cal = abs(e4.angle() - 100.0) < 3.0
+t4 = goto(e4, t4, 100, 360, hold=5000)   # 转到 360° 停 5 秒 → 触发校正
+s_mid = e4.angle()
+print("  物理 360° 处读数 = %+.2f°（校正后应 ≈ 360），scale=%+.4f"
+      % (s_mid, e4.scale))
+print("  校正次数 = %d，最近残差 %.2f°" % (e4.ref_fixes, e4.ref_err))
+t4 = goto(e4, t4, 360, 0, hold=800)
+a0 = e4.angle()
+print("  回到 0° 读数 = %+.2f°（应 ≈ 0）" % a0)
+print("  → %s" % ("通过" if ok_cal and abs(s_mid - 360) < 3
+                  and abs(a0) < 2 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 M：会话中零偏漂 8 LSB，来回转后回正 —— 参考校正应把零点拉回")
+print("=" * 70)
+random.seed(43)
+e5 = Steering()
+e5.set_weights(0.2, 1.0, 0.2)
+t5 = bias(e5, 0.0)
+e5.mark_zero()
+for _ in range(2000):                    # 漂移出现后静置 2 秒
+    t5 = feed(e5, 0, 0.0, t5, extra=8.0)
+print("  静置 2 秒读数 = %+.2f°（旧版会一路爬升）" % e5.angle())
+t5 = goto(e5, t5, 0, 180, hold=300, extra=8.0)
+t5 = goto(e5, t5, 180, 0, hold=5000, extra=8.0)
+print("  回正停稳后读数 = %+.2f°，校正次数 = %d"
+      % (e5.angle(), e5.ref_fixes))
+print("  → %s" % ("通过" if abs(e5.angle()) < 0.6 else "失败"))
