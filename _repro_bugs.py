@@ -275,8 +275,10 @@ e2.mark_zero()
 t2 = goto(e2, t2, 0, 90)               # 同样先标定量程
 e2.mark_plus90()
 t2 = goto(e2, t2, 90, 0, hold=200)
+deg2 = 0.0
 for _ in range(20000):
-    t2 = feed(e2, 0, 3.0, t2)
+    deg2 += 0.003                     # 3°/s × 1 ms；姿态要跟着转，否则
+    t2 = feed(e2, deg2, 3.0, t2)      # 重力不变，会被当成漂移
 print("  3°/s 持续 20 秒读数 = %+.2f°（理论 60，且不能被冻结）" % e2.angle())
 print("  still = %s（应为 False）" % e2.still)
 print("  → %s" % ("通过" if abs(e2.angle() - 60.0) < 1.0 and not e2.still
@@ -292,8 +294,10 @@ e3 = Steering()
 e3.set_weights(0.2, 1.0, 0.2)
 t3 = bias(e3, 0.0)
 e3.mark_zero()
+deg3 = 0.0
 for _ in range(10000):
-    t3 = feed(e3, 0, 0.5, t3)
+    deg3 += 0.0005
+    t3 = feed(e3, deg3, 0.5, t3)
 print("  0.5°/s 持续 10 秒读数 = %+.2f°（理论 5；被冻结则 ≈ 0）"
       % e3.angle())
 print("  still = %s（应为 True）" % e3.still)
@@ -388,3 +392,42 @@ p2p7 = max(vals7) - min(vals7)
 print("  松手瞬间 %+.2f° → 5 秒后 %+.2f°（漂移 %+.2f°），波动 %.2f°"
       % (a_start, a_end, a_end - a_start, p2p7))
 print("  → %s" % ("通过" if abs(a_end - a_start) < 0.6 and p2p7 < 1.2 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 P：零偏被一次误学习打飞（实测 190 LSB ≈ 11.6°/s），静置能否自愈")
+print("       旧版此后读数 3°/s 匀速爬 26 秒（84°），再也不收敛")
+print("=" * 70)
+random.seed(61)
+e8 = Steering()
+e8.set_weights(0.2, 1.0, 0.2)
+t8 = bias(e8, 0.0)
+e8.mark_zero()
+e8._bias = [50.0, 150.0, 190.0]        # 复刻实测被污染后的零偏
+vals8 = []
+for i in range(60000):
+    t8 = feed(e8, 0, 0.0, t8, gyro_noise=60)
+    if i % 100 == 0:
+        vals8.append(e8.angle())
+print("  60 秒读数：末值 %+.2f°，最大偏离 %.2f°，零偏收敛到 (%.1f, %.1f, %.1f)"
+      % (e8.angle(), max(abs(v) for v in vals8), *e8._bias))
+print("  → %s" % ("通过" if abs(e8.angle()) < 2.0 and max(abs(v) for v in vals8) < 6.0
+                  else "失败"))
+
+print()
+print("=" * 70)
+print("场景 Q：恒定 3°/s 的零偏残差（旧版的典型故障），静置 40 秒")
+print("       「窗口净转角」会把它当成慢转，只有重力能识破")
+print("=" * 70)
+random.seed(67)
+e9 = Steering()
+e9.set_weights(0.2, 1.0, 0.2)
+t9 = bias(e9, 0.0)
+e9.mark_zero()
+for i in range(40000):
+    t9 = feed(e9, 0, 0.0, t9, gyro_noise=60, extra=49.0)   # 49 LSB ≈ 3°/s
+a9 = e9.angle()
+b9 = e9._bias
+print("  40 秒后读数 = %+.2f°（旧版会爬 120°），零偏已学到 (%.1f, %.1f, %.1f)"
+      % (a9, b9[0], b9[1], b9[2]))
+print("  → %s" % ("通过" if abs(a9) < 3.0 else "失败"))
