@@ -25,22 +25,23 @@ def grav(deg):
                  for i in range(3))
 
 
-def feed(e, deg, rate, t, noise=40, gyro_noise=0):
+def feed(e, deg, rate, t, noise=40, gyro_noise=0, extra=0.0):
     g = grav(deg)
     a = [int(8192 * g[i] + random.gauss(0, noise)) for i in range(3)]
-    w = [int(rate * GYRO_SCALE * TRUE_AXIS[i] + random.gauss(0, gyro_noise))
+    w = [int(rate * GYRO_SCALE * TRUE_AXIS[i] + extra
+             + random.gauss(0, gyro_noise))
          for i in range(3)]
     e.update(w[0], w[1], w[2], a[0], a[1], a[2], t)
     return t + 0.001
 
 
-def goto(e, t, d0, d1, speed=120.0, hold=300):
+def goto(e, t, d0, d1, speed=120.0, hold=300, extra=0.0):
     sec = max(0.001, abs(d1 - d0) / speed)
     n = max(1, int(sec * 1000))
     for i in range(n):
-        t = feed(e, d0 + (d1 - d0) * i / n, (d1 - d0) / sec, t)
+        t = feed(e, d0 + (d1 - d0) * i / n, (d1 - d0) / sec, t, extra=extra)
     for _ in range(hold):
-        t = feed(e, d1, 0.0, t)
+        t = feed(e, d1, 0.0, t, extra=extra)
     return t
 
 
@@ -218,3 +219,81 @@ from app import SCALE_MIN, SCALE_MAX
 for bad in (64.15, -68.0, 0.0, 1.05, -1.0):
     ok = SCALE_MIN <= abs(bad) <= SCALE_MAX
     print("  scale=%+7.2f → %s" % (bad, "接受" if ok else "拒绝，回退 1.0"))
+
+
+print("=" * 70)
+print("场景 H：零偏在运行中漂移（真机实测 0.12~0.15°/s，36 秒漂 5.9°）")
+print("       标定后陀螺零偏变化 +10 LSB（≈0.6°/s），静置 60 秒")
+print("=" * 70)
+random.seed(31)
+e = Steering()
+e.set_weights(0.2, 1.0, 0.2)
+t = bias(e, 0.0)                       # 校准期间零偏正常
+e.mark_zero()
+d0 = e.angle()
+t_end = t + 60.0
+still_seen = 0
+while t < t_end:
+    t = feed(e, 0, 0.0, t, extra=10.0)  # 静置，但零偏已漂 +10 LSB
+    if e.still:
+        still_seen += 1
+drift = e.angle() - d0
+print("  静置 60 秒漂移 = %+.3f°（旧版约 %+.1f°，应 ≈ 0）"
+      % (drift, -60 * 10 / GYRO_SCALE * abs(e.scale)))
+print("  判定静止的帧数 = %d / %d" % (still_seen, int(60 / 0.001)))
+print("  零偏估计 = (%+.2f, %+.2f, %+.2f) LSB（应接近 +10）"
+      % tuple(e._bias))
+print("  → %s" % ("通过" if abs(drift) < 0.3 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 I：零偏漂移期间转动，读数仍须准确（零偏跟踪是否跟上）")
+print("=" * 70)
+# 先走一遍正常标定：scale 会把转轴夹角 cosβ(≈0.9475) 吸收掉，
+# 否则拿未标定的 raw 去比物理角，天然少 5%（那是压缩，不是 bug）
+t = goto(e, t, 0, 90, hold=400, extra=10.0)
+e.mark_plus90()
+print("  标定 +90° 后 scale = %+.4f（≈1/cosβ）" % e.scale)
+t = goto(e, t, 90, 0, hold=400, extra=10.0)
+print("  回到 0° 读数 = %+.2f°（应 ≈ 0）" % e.angle())
+t = goto(e, t, 0, 90, hold=400, extra=10.0)
+print("  再转到 +90° 读数 = %+.2f°（应 ≈ 90）" % e.angle())
+t = goto(e, t, 90, -90, hold=400, extra=10.0)
+a_neg = e.angle()
+print("  转到 -90° 读数 = %+.2f°（应 ≈ -90）" % a_neg)
+print("  → %s" % ("通过" if abs(a_neg + 90.0) < 0.5 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 J：慢速真转动不能被静止判据吃掉（3°/s 转 20 秒 = 60°）")
+print("=" * 70)
+random.seed(33)
+e2 = Steering()
+e2.set_weights(0.2, 1.0, 0.2)
+t2 = bias(e2, 0.0)
+e2.mark_zero()
+t2 = goto(e2, t2, 0, 90)               # 同样先标定量程
+e2.mark_plus90()
+t2 = goto(e2, t2, 90, 0, hold=200)
+for _ in range(20000):
+    t2 = feed(e2, 0, 3.0, t2)
+print("  3°/s 持续 20 秒读数 = %+.2f°（理论 60，且不能被冻结）" % e2.angle())
+print("  still = %s（应为 False）" % e2.still)
+print("  → %s" % ("通过" if abs(e2.angle() - 60.0) < 1.0 and not e2.still
+                  else "失败"))
+
+print()
+print("=" * 70)
+print("场景 K：低于判据的极慢转动（0.5°/s）行为 —— 会被静止锁冻结")
+print("       这是设计取舍：判据 25 LSB ≈ 1.5°/s，比死区还慢，不影响驾驶")
+print("=" * 70)
+random.seed(35)
+e3 = Steering()
+e3.set_weights(0.2, 1.0, 0.2)
+t3 = bias(e3, 0.0)
+e3.mark_zero()
+for _ in range(10000):
+    t3 = feed(e3, 0, 0.5, t3)
+print("  0.5°/s 持续 10 秒读数 = %+.2f°（理论 5；被冻结则 ≈ 0）"
+      % e3.angle())
+print("  still = %s（应为 True）" % e3.still)

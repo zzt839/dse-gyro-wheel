@@ -49,6 +49,19 @@ ACCEL_SCALE = 8192.0      # LSB per g（实测静止时 |g| ≈ 8200 ✓）
 # 表现就是「标定完没有负数、莫名其妙的加圈」）。
 STILL_LSB = 250
 
+# ---- 静止零速修正（ZUPT）----
+# 陀螺零偏会随温度缓慢漂移，启动时标一次并不够：静置时残差哪怕只剩
+# 5 LSB（≈0.3°/s），也会被一帧不漏地积分下去，角度就以每秒零点几度
+# 单向爬升 —— 表现正是「不动的时候度数一直在变」（实测 0.12~0.15°/s，
+# 36 秒漂 5.9°）。所以运行时持续做两件事：
+#   1) 判定真静止后停止积分 → 角度绝对冻结，杜绝可见漂移
+#   2) 同时用低通把零偏往实测残差上跟 → 下次转动起点是准的
+# 静止判据取自 50 ms 低通后的三轴残差，单帧手抖不会误判。
+STILL_TRACK_LSB = 25.0     # 残差门槛（≈1.5°/s）
+STILL_LP_TAU = 0.05        # 判据低通时间常数（秒）
+STILL_HOLD_S = 0.12        # 连续静止多久才判定真静止（秒）
+STILL_TRACK_TAU = 0.40     # 零偏收敛时间常数（秒）
+
 FONT = ("Microsoft YaHei UI", 9)
 FONT_B = ("Microsoft YaHei UI", 9, "bold")
 FONT_MONO = ("Consolas", 9)
@@ -182,6 +195,10 @@ class Steering:
         self.calibrated = False
         self._prev_t = None
 
+        self._w_lp = [0.0, 0.0, 0.0]   # 去零偏后残差的低通（静止判据）
+        self._still_t = 0.0            # 已连续静止的时长（秒）
+        self.still = False             # 当前是否判定为静止
+
         # 标定点（raw 读数）
         self.raw_zero = None
         self.raw_plus = None
@@ -293,9 +310,39 @@ class Steering:
             dt = 0.0
 
         w = (gx - self._bias[0], gy - self._bias[1], gz - self._bias[2])
+
+        # ---- 静止检测（三轴残差都小，且持续 STILL_HOLD_S）----
+        if dt > 0.0:
+            kf = min(1.0, dt / STILL_LP_TAU)
+            for i in range(3):
+                self._w_lp[i] += (w[i] - self._w_lp[i]) * kf
+        if max(abs(v) for v in self._w_lp) < STILL_TRACK_LSB:
+            self._still_t += dt
+        else:
+            self._still_t = 0.0
+        # 快速退出：只看低通会把「起步」的头几十毫秒一起冻结，这段丢角
+        # 还会被写进量程标定（实测每次换向少 0.6°，往返几次就到 4°）。
+        # 瞬时残差一旦明显超过噪声水平就立刻解锁，丢失降到 0.03° 量级。
+        if max(abs(v) for v in w) > 2.0 * STILL_TRACK_LSB:
+            self._still_t = 0.0
+            self._w_lp[0], self._w_lp[1], self._w_lp[2] = w
+        self.still = self._still_t >= STILL_HOLD_S
+
         rate = _dot(w, self._axis) / GYRO_SCALE
         if abs(rate) > RATE_MAX:      # 坏帧：丢弃，不积分
             rate = 0.0
+
+        if self.still:
+            # 真静止：零偏跟住实测残差，同时停止积分。
+            # 只跟踪零偏不够 —— 残差收敛前的几秒里角度照样在爬；
+            # 停止积分才是「不动就不变」的硬保证。
+            if dt > 0.0:
+                kb = min(1.0, dt / STILL_TRACK_TAU)
+                for i in range(3):
+                    self._bias[i] += w[i] * kb
+                    self._w_lp[i] -= w[i] * kb   # 残差随零偏同步收敛
+            rate = 0.0
+
         self.rate = rate
         self.raw += rate * dt
 
@@ -324,7 +371,7 @@ class Reader:
             "status": "未连接", "status_color": DIM,
             "device": None, "hz": 0.0, "battery": 0,
             "raw": 0.0, "angle": 0.0, "turns": 0.0, "out": 0.0,
-            "calib": 0.0, "calibrated": False,
+            "calib": 0.0, "calibrated": False, "still": False,
             "gyro": (0.0, 0.0, 0.0), "accel": (0.0, 0.0, 0.0),
             "scale": 1.0, "origin": 0.0, "vjoy_ok": False,
             "vjoy_msg": "—",
@@ -482,6 +529,7 @@ class Reader:
                           turns=self.eng.turns_f(cfg["invert"]),
                           out=out, calib=self.eng.calib_progress,
                           calibrated=self.eng.calibrated,
+                          still=self.eng.still,
                           gyro=(st.gyro_x, st.gyro_y, st.gyro_z),
                           accel=(st.accel_x, st.accel_y, st.accel_z),
                           scale=self.eng.scale, origin=self.eng.origin)
@@ -702,6 +750,9 @@ class App(tk.Tk):
         self.l_turn.pack(side="left", padx=(0, 14))
         self.l_state = ttk.Label(row, text="校准中", style="Val.TLabel")
         self.l_state.pack(side="left")
+        # 静止锁：真静止时角度被冻结，用来解释「为什么读数不动了」
+        self.l_still = ttk.Label(row, text="", style="Val.TLabel")
+        self.l_still.pack(side="left", padx=(12, 0))
 
         # 陀螺仪原始读数：转动时这里必须变化，否则说明根本没读到 IMU
         g2 = ttk.Frame(f, style="Card.TFrame")
@@ -905,6 +956,10 @@ class App(tk.Tk):
             self.l_state.configure(
                 text="陀螺零偏 %.0f%%（请拿稳手柄别动）" % (s["calib"] * 100),
                 foreground=WARN)
+        if s.get("still"):
+            self.l_still.configure(text="静止锁 · 角度已冻结", foreground=OK)
+        else:
+            self.l_still.configure(text="")
 
         self._draw_gauge(s["out"], s["angle"])
 
