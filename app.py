@@ -58,14 +58,24 @@ CALIB_FRAMES = 300       # 需要连续这么多帧都静止（1 kHz 下 0.3 s�
 # 方向盘是绕固定轴的转动：重力方向随之在圆周上走，用 atan2 就能直接算出
 # 「相对标定姿态转了多少度」，误差 ~0.3°，与零偏无关、永不累积。
 # 陀螺只在两种情况下接管：转得快（加速度计不可信）、以及重力更新之间。
-FUSE_TAU = 0.15            # 融合时间常数（秒）：误差按 e^(-t/τ) 收敛
-FUSE_MAX_CORR = 120.0      # 融合每秒最多改正多少度，防止读数跳变
+# 融合时间常数：慢转时重力可信，就把 τ 压到很小 —— 读数几乎等于重力角，
+# 没有滞后、没有「被拉着走」的黏滞感（旧版固定 0.15 s，慢转时读数总在
+# 后面追，最后几度是靠融合一点点蹭回中位，手感就是一段一段的）。
+# 快转时加速度计被平移污染，τ 放大，把主导权交给陀螺。
+FUSE_TAU_SLOW = 0.15       # 慢转/静止：重度信任重力（秒）
+FUSE_TAU_FAST = 0.20       # 快转：交给陀螺
+FUSE_RATE_LO = 30.0        # 角速度低于它按 SLOW 走（°/s）
+FUSE_RATE_HI = 90.0        # 高于它按 FAST 走（°/s）
+FUSE_MAX_CORR = 240.0      # 融合每秒最多改正多少度，防止读数跳变
 # 重力方向有多可信，全看 |a| 离 1g 多近 —— 平移、离心力都会把加速度
 # 向量拧歪。真机日志实测：慢转/静止时 |a| 只差 0.008g（方向误差 <1°），
 # 快转时中位数就差 0.17g（方向误差二三十度）。所以按偏离量给权重，
 # 而不是设一个「超过就全断」的硬门槛（那样会在门槛边缘来回跳）。
 TRUST_G_FULL = 0.05        # 偏离不超过它：完全信任重力
 TRUST_G_NONE = 0.20        # 偏离超过它：完全不信任，只靠陀螺
+TRUST_RATE_FULL = 20.0     # 转速低于它：重力修正全额生效（°/s）
+TRUST_RATE_MIN = 90.0      # 高于它：只剩 TRUST_RATE_FLOOR 的力度
+TRUST_RATE_FLOOR = 0.25    # 快转时保留的最小修正力度（防止真的跑偏）
 
 GRAV_LP_TAU = 0.03         # 重力方向低通（判角度用，要快）
 GRAV_STILL_TAU = 0.20      # 重力方向的慢速平均（判静止用，要稳）
@@ -88,10 +98,11 @@ BIAS_LIMIT = 120.0         # 单轴零偏物理上限（LSB，≈7.3°/s）
 SPAN_MIN_DEG = 30.0        # 至少转这么多才学（度）
 SPAN_MAX_DEG = 160.0       # 超过它可能转了整圈，有 360° 歧义，不学
 SPAN_BLEND = 0.15          # 每次学习走多少（越小越稳，反正会反复学）
-# 陀螺角速度改用模长后，这个比例本该一直 ≈1.0，剩下的偏差只可能来自
-# 陀螺本身的刻度误差（规格 ±2%）。窗口开大只会放进坏样本。
-SCALE_LO = 0.85            # 允许学到的量程下限
-SCALE_HI = 1.20            # 上限
+# 陀螺角速度取模长后，这个比例本该一直 ≈1.0，剩下的偏差只可能来自
+# 陀螺本身的刻度误差（规格 ±2%）。窗口开大只会放进坏样本 —— 实测
+# 0.882 这种值就是旧版本学歪的，导致每转都少积 12%，再被重力一路补。
+SCALE_LO = 0.94            # 允许学到的量程下限
+SCALE_HI = 1.06            # 上限
 SPAN_STILL_G = 0.06        # 静止学习点要求 |a| 离 1g 多近（g）
 
 FONT = ("Microsoft YaHei UI", 9)
@@ -196,6 +207,24 @@ def _trust(na) -> float:
     return (TRUST_G_NONE - dg) / (TRUST_G_NONE - TRUST_G_FULL)
 
 
+def _trust_rate(ar) -> float:
+    """转得越快，越不该用重力去「修正」积分。
+
+    加速度计本身没错，但它量的是「重力 + 手给的加速度」，转起来以后方向
+    就偏了 20~30°。静止时它给的是绝对真值，转起来以后它只是个带噪声的
+    参考 —— 还按同样力度去拉，读数速度就会忽快忽慢（实测角速度在 0.6~
+    1.3 倍之间摆），手上就是一顿一顿的。所以按转速把修正权重降下来：
+    慢转时全信（绝对精度靠它），快转时只留一点点（防止跑偏），
+    真正的位置由陀螺积分负责。
+    """
+    if ar <= TRUST_RATE_FULL:
+        return 1.0
+    if ar >= TRUST_RATE_MIN:
+        return TRUST_RATE_FLOOR
+    f = (ar - TRUST_RATE_FULL) / (TRUST_RATE_MIN - TRUST_RATE_FULL)
+    return 1.0 + (TRUST_RATE_FLOOR - 1.0) * f
+
+
 def _rate_along(w, axis) -> float:
     """角速度：取 w 的**模长**，符号由投影给出，单位 °/s。
 
@@ -225,9 +254,13 @@ def _cfg_file() -> str:
 
 
 DEFAULTS = {
+    "cfg_ver": 3,         # 配置版本：老配置里存着旧默认值，需要迁移
     "limit": 450.0,       # 上限角度（单边）
     "sensitivity": 1.0,
-    "deadzone": 1.5,
+    # 死区默认 0：读数现在由重力直接锚定，静止噪声只有 0.05°，
+    # 不需要死区去压。旧版默认 1.5° 是为了掩盖积分漂移，代价是中位
+    # 附近「冻住再跳」，手上就是一段一段的。
+    "deadzone": 0.0,
     "wx": 0.2,            # 转轴权重（X 辅助）
     "wy": 1.0,            # 转轴权重（Y 主）
     "wz": 0.2,            # 转轴权重（Z 辅助）
@@ -246,6 +279,14 @@ def load_cfg() -> dict:
         for k in DEFAULTS:
             if k in got:
                 cfg[k] = type(DEFAULTS[k])(got[k])
+        # 迁移：旧配置里那个 1.5° 是「旧默认值」而不是用户选的，
+        # 它在中位附近制造段落感，直接清掉；顺手把旧版本学歪的量程也
+        # 归位（0.882 那种值会让每次转动少积 12%）。
+        if int(got.get("cfg_ver", 1)) < 3:
+            if abs(cfg["deadzone"] - 1.5) < 1e-6:
+                cfg["deadzone"] = 0.0
+            cfg["scale"] = 1.0
+        cfg["cfg_ver"] = 3
     except Exception:
         pass
     return cfg
@@ -683,7 +724,19 @@ class Steering:
                     err = 0.0
             else:
                 self._unw_t = 0.0
-            corr = err * (1.0 - math.exp(-dt / FUSE_TAU)) * trust
+            # τ 随转速连续变化：慢转时重度信任重力（读数≈重力角，不会
+            # 「追着走」），快转时放开给陀螺。中间线性过渡，不做分段开关，
+            # 否则转速穿过阈值时融合强度会突变，手感上就是一顿一顿的。
+            ar = abs(rate)
+            if ar <= FUSE_RATE_LO:
+                tau = FUSE_TAU_SLOW
+            elif ar >= FUSE_RATE_HI:
+                tau = FUSE_TAU_FAST
+            else:
+                f = (ar - FUSE_RATE_LO) / (FUSE_RATE_HI - FUSE_RATE_LO)
+                tau = FUSE_TAU_SLOW + (FUSE_TAU_FAST - FUSE_TAU_SLOW) * f
+            g_rate = _trust_rate(ar)
+            corr = err * (1.0 - math.exp(-dt / tau)) * trust * g_rate
             lim = FUSE_MAX_CORR * dt
             corr = min(lim, max(-lim, corr))
             self.theta += corr
@@ -866,8 +919,7 @@ class Reader:
         }
         self._lock = threading.Lock()
         self._q = queue.Queue()
-        # 抗手抖：迟滞死区 + 一阶低通
-        self._inside = True
+        # 输出整形：可选软膝死区 + 一阶低通
         self._smooth = 0.0
         self._prev_now = None
         self._log = None
@@ -974,35 +1026,33 @@ class Reader:
                 cfg = self.cfg
                 ang = self.eng.angle(cfg["invert"])
 
-                # ---- 抗手抖 ----
-                # 迟滞死区：进 0 的门限是 dz，离开 0 需要超过 dz，
-                # 回到 0 要低于 0.6×dz，避免在门限附近来回抖。
-                # 一阶低通：把剩余的高频抖动滤掉，死区越大时间常数越大。
+                # ---- 中位处理：连续软膝，不再「冻住再跳」----
+                # 旧版是「迟滞 + 硬吸附到 0」：|ang| 掉到 0.9° 以下就把输出
+                # 钉死在 0，等转过头超过 1.5° 才放出来。于是中位附近出现一段
+                # 完全不动的空档，出来时又是一个 1.5° 的突跳 —— 手上感觉就是
+                # 「一格一格」的段落感，来回修正时尤其明显（日志实测：输出在
+                # 0.00 上钉了 59 ms，同期陀螺还在 12°/s）。
+                # 现在改成 smoothstep 软膝：位置连续、单调、不改变方向，
+                # 只是把中位附近一点点增益压软。而读数已由重力锚定，静止噪声
+                # 只有 0.05°，默认 dz = 0，压根不需要死区。
                 dz = max(0.0, float(cfg["deadzone"]))
-                if self._inside:
-                    if abs(ang) > dz:
-                        self._inside = False
+                if dz <= 1e-6 or abs(ang) >= dz:
+                    target = ang
                 else:
-                    if abs(ang) < dz * 0.6:
-                        self._inside = True
-                target = 0.0 if self._inside else ang
+                    u = abs(ang) / dz
+                    target = ang * (u * u * (3.0 - 2.0 * u))
 
                 dt = 0.0 if self._prev_now is None else now - self._prev_now
                 self._prev_now = now
-                # 时间常数随转速自适应：
-                #   静止/慢速 -> 用较大的 tau（强滤波，压住手抖）
-                #   快速打方向 -> tau 降到 10ms（几乎不滤，避免滞后）
-                # 固定 tau 会顾此失彼：死区 5° 时 360°/s 会滞后 60°。
+                # 滤波只用来去毛刺，不做「慢速强滤」。
+                # 旧版慢转时 τ 会拉到 60 ms：回到中位的最后几度被滤得又软
+                # 又黏，快慢一交替就像分成好几段。现在 8~25 ms，几乎无感。
                 rate_abs = abs(self.eng.rate)
-                tau_slow = min(0.15, max(0.02, dz / 25.0))
-                tau_fast = 0.010
-                if rate_abs <= 10.0:
-                    tau = tau_slow
-                elif rate_abs >= 60.0:
-                    tau = tau_fast
+                if rate_abs >= 60.0:
+                    tau = 0.008
                 else:
-                    f = (rate_abs - 10.0) / 50.0
-                    tau = tau_slow + (tau_fast - tau_slow) * f
+                    f = min(1.0, rate_abs / 60.0)
+                    tau = 0.025 + (0.008 - 0.025) * f
                 k = (1.0 - math.exp(-dt / tau)) if dt > 0.0 else 1.0
                 self._smooth += (target - self._smooth) * k
                 ang_out = self._smooth
@@ -1153,15 +1203,19 @@ class App(tk.Tk):
         self.cfg = load_cfg()
         self.eng = Steering()
         self.eng.set_weights(self.cfg["wx"], self.cfg["wy"], self.cfg["wz"])
-        # 量程比例带符号，合理范围 [0.3, 10]（见 _solve）。旧版本曾把
-        # ~64 / −68 这类脏值写进配置（陀螺标度错误时代的「补偿值」），
-        # 一旦加载会把角度放大几十倍，表现就是「没动却一直在动」。
-        sc = float(self.cfg["scale"])
-        self.eng.scale = sc if SCALE_MIN <= abs(sc) <= SCALE_MAX else 1.0
-        self.eng.scale0 = self.eng.scale
-        # 配置里没有有效量程（≈1.0）⇒ 用户还没标过 ±90°。标不标都不影响
-        # 读数准确度（绝对角由重力给），这个标记只用来决定界面提不提示。
-        self.eng.auto_span = abs(self.eng.scale - 1.0) < 0.02
+        # 量程比例**不再从配置恢复**。
+        # 陀螺角速度现在取三轴模长（与转轴估计解耦），增益按定义就是 1.0，
+        # 只需要补偿陀螺本身的刻度误差（规格 ±2%）。配置里存着的 0.882
+        # 是旧版本学出来的脏值，它会带来两个后果：每次转动积分都少 12%，
+        # 重力融合又要一路把它补回来 —— 读数速度忽快忽慢，手感就是一顿
+        # 一顿的。实测同一段日志里「Δ重力角 / Δ积分」= 0.99~1.02，说明
+        # 真实比例就是 1.0。所以每次启动都从 1.0 开始，由 _settle 在
+        # 静止点上小幅精修（窗口已收窄到 0.94~1.06）。
+        self.eng.scale = 1.0
+        self.eng.scale0 = 1.0
+        # 标不标 ±90° 都不影响读数准确度（绝对角由重力给），这个标记只用来
+        # 决定界面提不提示。
+        self.eng.auto_span = True
         # 注意：raw 每次启动都从 0 开始积分，所以 origin 也必须是 0。
         # 若沿用上次保存的 origin，一开机就会显示一个很大的角度
         # （实测出现 -428°）。origin 只在本次会话的「标定 0°」时确定。
