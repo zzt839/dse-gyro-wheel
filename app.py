@@ -709,6 +709,11 @@ class Steering:
                 self._settle(tg)
         self._last_still = self.still
         self._axis_refine(gn, rate, t)
+        # 转角平面建不起来（标定时的姿态里转轴几乎与重力平行）时，
+        # 转轴一旦被精修成真正的转轴，就再试一次 —— 否则整个会话都会
+        # 退化成纯积分。
+        if self._u is None and self.g_ref is not None and self.still:
+            self._recompute_plane()
 
         if self._ref_flash > 0.0:
             self._ref_flash = max(0.0, self._ref_flash - dt)
@@ -854,6 +859,7 @@ class Reader:
             "device": None, "hz": 0.0, "battery": 0,
             "raw": 0.0, "angle": 0.0, "turns": 0.0, "out": 0.0,
             "calib": 0.0, "calibrated": False, "still": False, "ref": False,
+            "plane": True,
             "gyro": (0.0, 0.0, 0.0), "accel": (0.0, 0.0, 0.0),
             "scale": 1.0, "origin": 0.0, "vjoy_ok": False,
             "vjoy_msg": "—",
@@ -957,6 +963,14 @@ class Reader:
                 self.eng.update(st.gyro_x, st.gyro_y, st.gyro_z,
                                 st.accel_x, st.accel_y, st.accel_z, now)
 
+                # 零偏校准完、手柄第一次停稳时自动置零。
+                # 不这么做的话，只要用户忘了点「标定 0°」，转角平面就没建立，
+                # 重力角恒为 None ⇒ 融合整段不工作，退化成纯积分（漂移照旧）。
+                # 自动置零只确立参考方向，读数在点「标定 0°」前后都是 0，
+                # 所以不会误导；用户摆正后再点一次即可覆盖。
+                if self.eng.calibrated and self.eng.g_ref is None and self.eng.still:
+                    self.eng.mark_zero()
+
                 cfg = self.cfg
                 ang = self.eng.angle(cfg["invert"])
 
@@ -1015,6 +1029,7 @@ class Reader:
                           grav=self.eng.grav_lock,
                           grav_rate=self.eng.grav_rate,
                           ref=self.eng.ref_recent,
+                          plane=self.eng.g_ref is None or self.eng._u is not None,
                           gyro=(st.gyro_x, st.gyro_y, st.gyro_z),
                           accel=(st.accel_x, st.accel_y, st.accel_z),
                           scale=self.eng.scale, origin=self.eng.origin)
@@ -1468,6 +1483,12 @@ class App(tk.Tk):
                 foreground=OK)
         elif s.get("ref"):
             self.l_still.configure(text="正在被重力拉回", foreground=ACCENT)
+        elif not s.get("plane", True):
+            # 转轴与重力几乎平行（手柄平放在桌上那种姿态）时，绕轴转动
+            # 不改变重力方向，绝对角在数学上就测不出来，只能退回纯积分。
+            self.l_still.configure(
+                text="手柄朝向不对：转轴几乎与重力平行，测不出角度（请像握方向盘那样立起来）",
+                foreground=ERR)
         else:
             self.l_still.configure(text="", foreground=DIM)
 

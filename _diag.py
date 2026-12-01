@@ -80,8 +80,9 @@ def main(path):
         out.append((r[0], eng.angle_now, eng.theta_grav, eng.rate, na,
                     eng.still, eng.scale))
     last = out[-1]
-    print("结束读数 %.2f° / 重力角 %.2f° / scale %.3f / 转轴 %s"
-          % (last[1], last[2], last[6], [round(v, 3) for v in eng.axis]))
+    print("结束读数 %.2f° / 重力角 %s / scale %.3f / 转轴 %s"
+          % (last[1], "—" if last[2] is None else "%.2f°" % last[2],
+             last[6], [round(v, 3) for v in eng.axis]))
 
     # 只看「加速度干净」的帧：|a| 在 1g 附近时重力角才可信
     dev = [(abs(m.wrap180(o[1] - o[2])), i) for i, o in enumerate(out)
@@ -94,6 +95,9 @@ def main(path):
         print("%6.2f %7.2f %8.2f %6.2f %6.1f %5.2f"
               % (o[0], o[1], o[2], d, o[3], o[4]))
     n = len(dev)
+    if n == 0:
+        print("  没有可用的重力角样本（日志太短或手柄没停过）")
+        return
     dv = sorted(d for d, _ in dev)
     print("  |a| 干净帧 %d 个，中位偏差 %.2f°，95%% 以内 %.2f°"
           % (n, dv[n // 2], dv[int(n * 0.95)]))
