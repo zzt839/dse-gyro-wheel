@@ -343,3 +343,48 @@ t5 = goto(e5, t5, 180, 0, hold=5000, extra=8.0)
 print("  回正停稳后读数 = %+.2f°，校正次数 = %d"
       % (e5.angle(), e5.ref_fixes))
 print("  → %s" % ("通过" if abs(e5.angle()) < 0.6 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 N：手扶着方向盘（大幅手抖 + 低频晃动 + 零偏慢漂）静置 60 秒")
+print("       真实转角始终是 0°，读数不该慢慢爬走")
+print("=" * 70)
+random.seed(51)
+e6 = Steering()
+e6.set_weights(0.2, 1.0, 0.2)
+t6 = bias(e6, 0.0)
+e6.mark_zero()
+vals = []
+for i in range(60000):
+    tt = i / 1000.0
+    wob = (2.5 * math.sin(2 * math.pi * 1.4 * tt)
+           + 1.2 * math.sin(2 * math.pi * 3.7 * tt + 1.0)
+           + 0.8 * math.sin(2 * math.pi * 0.23 * tt))
+    t6 = feed(e6, 0.0, wob, t6, gyro_noise=110, extra=6.0)
+    if i % 100 == 0:
+        vals.append(e6.angle())
+p2p6 = max(vals) - min(vals)
+print("  60 秒读数：末值 %+.2f°，波动峰峰值 %.2f°，still=%s"
+      % (e6.angle(), p2p6, e6.still))
+print("  → %s" % ("通过" if abs(e6.angle()) < 2.0 and p2p6 < 3.0 else "失败"))
+
+print()
+print("=" * 70)
+print("场景 O：快速打到 180° 后松手，5 秒内读数必须站住")
+print("=" * 70)
+random.seed(57)
+e7 = Steering()
+e7.set_weights(0.2, 1.0, 0.2)
+t7 = bias(e7, 0.0)
+e7.mark_zero()
+t7 = goto(e7, t7, 0, 180, speed=200, hold=20)
+a_start = e7.angle()
+vals7 = []
+for _ in range(5000):
+    t7 = feed(e7, 180, 0.0, t7, gyro_noise=80, extra=4.0)
+    vals7.append(e7.angle())
+a_end = e7.angle()
+p2p7 = max(vals7) - min(vals7)
+print("  松手瞬间 %+.2f° → 5 秒后 %+.2f°（漂移 %+.2f°），波动 %.2f°"
+      % (a_start, a_end, a_end - a_start, p2p7))
+print("  → %s" % ("通过" if abs(a_end - a_start) < 0.6 and p2p7 < 1.2 else "失败"))

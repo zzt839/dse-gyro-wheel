@@ -49,26 +49,24 @@ ACCEL_SCALE = 8192.0      # LSB per g（实测静止时 |g| ≈ 8200 ✓）
 # 表现就是「标定完没有负数、莫名其妙的加圈」）。
 STILL_LSB = 250
 
-# ---- 静止处理：零偏跟踪 + 角度冻结，两级门槛 ----
-# 陀螺零偏会随温度缓慢漂移，启动时标一次并不够：静置时残差哪怕只剩
-# 5 LSB（≈0.3°/s），也会被一帧不漏地积分下去，角度就以每秒零点几度
-# 单向爬升 —— 表现正是「不动的时候度数一直在变」。
+# ---- 静止处理：窗口净转角判据 ----
+# 陀螺零偏会随温度漂移，手扶着方向盘时还有持续的手抖。只要还在积分，
+# 这些残差就会被一帧不漏地累加，表现为「不动的时候读数一直在变」。
 #
-# 但「判定静止就停止积分」不能用一个宽门槛：打方向时松手减速、短暂
-# 停顿非常频繁，宽门槛会把 1.5°/s 以下的真实转动也冻掉，每次永久丢
-# 一点，几百次就累积成十几度（实测回放：同姿态偏差 3.06° 平均、
-# 6.45° 最大，正是用户报的「转几圈后误差很大」）。
-# 所以拆成两条独立门槛：
-#   · 跟踪（宽，25 LSB≈1.5°/s）：静下来就把零偏往实测残差上跟
-#   · 冻结（窄，4 LSB≈0.25°/s）：只有真的停住才停止积分
-STILL_TRACK_LSB = 25.0     # 跟踪门槛（≈1.5°/s）
-STILL_LP_TAU = 0.05        # 判据低通时间常数（秒）
-TRACK_HOLD_S = 0.12        # 连续多久才启动跟踪（秒）
-STILL_TRACK_TAU = 0.40     # 零偏收敛时间常数（秒）
-
-FREEZE_LSB = 4.0           # 冻结门槛（≈0.25°/s）
-FREEZE_EXIT_LSB = 12.0     # 瞬时超过它就立即解冻（≈0.7°/s）
-FREEZE_HOLD_S = 0.30       # 连续静止多久才冻结（秒）
+# 旧版用「瞬时角速度 < 阈值就冻结」，实测不行：手扶时单轴抖动能到
+# 十几 °/s，瞬时门槛频繁被打断，永远冻结不上 —— 松开手后仍会再漂
+# 1~3°才停住。真正的判据应该是「这一段到底有没有转出去」：
+#   · 窗口内净转角（Σω·dt）很小 ⇒ 是在抖，不是在转 ⇒ 撤销这段积分
+#   · 同时把窗口内的平均残差吸收进零偏，下一次残差自然归零
+# 撤销量按时间常数 REWIND_TAU 平滑扣除，避免读数突然跳一下。
+LOCK_WIN_S = 0.60          # 观察窗口（秒）
+NET_LOCK_DEG = 4.0         # 窗口净转角小于它 ⇒ 视为没动（≈5°/s 以下）
+NET_TINY_DEG = 1.2         # 净转角小到这个程度，无论方向都算静止
+NET_PATH_RATIO = 0.45      # 净转角 / 总路程 低于它 ⇒ 来回抖，不是单向转
+LOCK_PEAK_RATE = 40.0      # 窗口内峰值角速度上限（°/s），超过说明真在打
+LOCK_EVAL_S = 0.10         # 评估间隔（秒）
+REWIND_TAU = 0.03          # 撤销积分的平滑时间常数（秒）
+BIAS_ABSORB_RATE = 8.0     # 零偏吸收上限（°/s），避免把慢转当零偏吞掉
 
 # ---- 重力参考校正 ----
 # 纯陀螺积分有两个天生的累积误差：零偏漂移和「转动轴不可能每次都一样」
@@ -234,10 +232,10 @@ class Steering:
         self.calibrated = False
         self._prev_t = None
 
-        self._w_lp = [0.0, 0.0, 0.0]   # 去零偏后残差的低通（静止判据）
-        self._track_t = 0.0            # 连续「可以跟零偏」的时长
-        self._freeze_t = 0.0           # 连续「真的停住」的时长
-        self.still = False             # 当前是否冻结积分（UI 显示）
+        self._win = []                 # 观察窗口：[(t, rate, dt, w), ...]
+        self._last_eval = 0.0          # 上次窗口评估的时间
+        self._rewind = 0.0             # 待平滑撤销的积分角（度）
+        self.still = False             # 当前是否判定为静止（UI 显示）
 
         # 重力参考校正
         self.g_ref = None              # 标定 0° 时的重力方向
@@ -337,6 +335,10 @@ class Steering:
         self._ref_dwell = 0.0
         self._ref_step = 0.0
         self.ref_fixes = 0
+        # 标定这一刻视为「静止」：清空观察窗口，别把标定前的移动算成抖动
+        self._win.clear()
+        self._rewind = 0.0
+        self._last_eval = 0.0
         # 从这一刻开始累计运动，供 ±90° 标定时反推实际转角
         self._pca = [[0.0] * 3 for _ in range(3)]
         self._wsum = [0.0, 0.0, 0.0]
@@ -432,60 +434,72 @@ class Steering:
             dt = 0.0
 
         w = (gx - self._bias[0], gy - self._bias[1], gz - self._bias[2])
-
-        # ---- 两级静止判据 ----
-        if dt > 0.0:
-            kf = min(1.0, dt / STILL_LP_TAU)
-            for i in range(3):
-                self._w_lp[i] += (w[i] - self._w_lp[i]) * kf
-        lp_max = max(abs(v) for v in self._w_lp)
-        inst_max = max(abs(v) for v in w)
-
-        # 跟踪：宽门槛（1.5°/s），静下来就把零偏往实测残差上跟。
-        # 门槛不能和冻结一样窄：零偏残差本身就有 0.5°/s 量级，太窄就
-        # 永远学不到，漂移无从消除（实测场景 H 会从 0.08° 退化到 0.69°）。
-        if lp_max < STILL_TRACK_LSB:
-            self._track_t += dt
-        else:
-            self._track_t = 0.0
-        # 冻结：窄门槛，只有真的停住才停止积分（宽门槛会吃掉真实转动）
-        if lp_max < FREEZE_LSB:
-            self._freeze_t += dt
-        else:
-            self._freeze_t = 0.0
-        # 瞬时残差明显超出噪声就直接解冻/停止跟踪，起步不丢角
-        if inst_max > FREEZE_EXIT_LSB:
-            self._freeze_t = 0.0
-        if inst_max > 2.0 * STILL_TRACK_LSB:
-            self._track_t = 0.0
-            self._w_lp[0], self._w_lp[1], self._w_lp[2] = w
-
-        self.still = self._freeze_t >= FREEZE_HOLD_S
-
         rate = _dot(w, self._axis) / GYRO_SCALE
         if abs(rate) > RATE_MAX:      # 坏帧：丢弃，不积分
             rate = 0.0
 
-        if self._track_t >= TRACK_HOLD_S and dt > 0.0:
-            # 零偏跟住实测残差：残差本身就是要减掉的量，跟到 0 即可
-            kb = min(1.0, dt / STILL_TRACK_TAU)
-            for i in range(3):
-                self._bias[i] += w[i] * kb
-                self._w_lp[i] -= w[i] * kb   # 残差随零偏同步收敛
+        # 先把上一轮判成「只是抖动」的积分平滑扣掉（视觉上不跳）
+        if dt > 0.0 and self._rewind != 0.0:
+            step = self._rewind * min(1.0, dt / REWIND_TAU)
+            self.raw -= step
+            self._rewind -= step
+            if abs(self._rewind) < 1e-4:
+                self._rewind = 0.0
 
-        if self.still:
-            # 真停住（<0.25°/s 且持续 0.3 s）才冻结：此时没有任何转动可丢，
-            # 冻结只是把「残差收敛前的最后一丁点蠕动」也一并按掉
-            self.rate = 0.0
-        else:
-            self.rate = rate
-            self.raw += rate * dt
-            # 累计运动（Σw·wᵀ 与 Σw），供 ±90° 标定反推实际转角
-            if w[0] * w[0] + w[1] * w[1] + w[2] * w[2] > 40000.0:   # >12°/s
-                for i in range(3):
-                    self._wsum[i] += w[i]
-                    for j in range(3):
-                        self._pca[i][j] += w[i] * w[j]
+        self.raw += rate * dt
+        self.rate = rate
+        # 立刻起转就取消「静止」标志，不必等下一个评估周期（UI 不误导）
+        if abs(rate) > 15.0:
+            self.still = False
+
+        # 累计运动（Σw·wᵀ 与 Σw），供 ±90° 标定反推实际转角
+        if abs(rate) > 12.0:
+            for i in range(3):
+                self._wsum[i] += w[i]
+                for j in range(3):
+                    self._pca[i][j] += w[i] * w[j]
+
+        # ---- 静止判据：观察窗口内的净转角 ----
+        # 手扶着方向盘时单帧角速度能抖到十几 °/s，任何瞬时门槛都会被打断。
+        # 换成「这一整段到底有没有转出去」：净转角小 ⇒ 是抖动，撤销它。
+        if dt > 0.0:
+            self._win.append((t, rate, dt, w))
+            while self._win and t - self._win[0][0] > LOCK_WIN_S:
+                self._win.pop(0)
+            if (self._win and t - self._win[0][0] >= LOCK_WIN_S * 0.75
+                    and t - self._last_eval >= LOCK_EVAL_S):
+                self._last_eval = t
+                net = 0.0
+                path = 0.0
+                peak = 0.0
+                mw = [0.0, 0.0, 0.0]
+                for e in self._win:
+                    step = e[1] * e[2]
+                    net += step
+                    path += abs(step)
+                    if abs(e[1]) > peak:
+                        peak = abs(e[1])
+                    for i in range(3):
+                        mw[i] += e[3][i]
+                n = len(self._win)
+                mw = [v / n for v in mw]
+                # 静止 = 净转角几乎为零，或者「来回抖」（净转角只占总路程
+                # 一小部分）。后者能把「手扶着方向盘持续微抖」和「3°/s 的
+                # 单向慢转」区分开 —— 慢转的净转角 ≈ 总路程。
+                shaky = (abs(net) < NET_LOCK_DEG and path > 1e-6
+                         and abs(net) / path < NET_PATH_RATIO)
+                if peak < LOCK_PEAK_RATE and (abs(net) < NET_TINY_DEG or shaky):
+                    self.still = True
+                    self._rewind += net      # 稍后平滑撤销这段积分
+                    # 窗口平均残差就是零偏误差，吸收掉；下一次残差自然归零
+                    mr = _dot(mw, self._axis) / GYRO_SCALE
+                    if abs(mr) < BIAS_ABSORB_RATE:
+                        for i in range(3):
+                            self._bias[i] += mw[i] * 0.9
+                    self._win.clear()
+                else:
+                    self.still = False
+
 
         # ---- 重力参考校正 ----
         gn = _norm((ax, ay, az))
@@ -496,7 +510,7 @@ class Steering:
         if self._ref_flash > 0.0:
             self._ref_flash = max(0.0, self._ref_flash - dt)
         if (self.g_ref is not None and len(self._g_hist) >= 5
-                and lp_max < REF_RATE_LSB):
+                and self.still):
             h = self._g_hist[-20:]
             gm = _norm(tuple(sum(v[i] for v in h) / len(h)
                              for i in range(3)))
@@ -768,6 +782,12 @@ class Reader:
         """自动记录原始数据，便于事后定位。5 MB 后滚动重写。"""
         try:
             p = os.path.join(_cfg_dir(), "live.csv")
+            # 上一次的日志留一份，方便事后对比（否则每次启动都被覆盖）
+            try:
+                if os.path.exists(p) and os.path.getsize(p) > 2048:
+                    os.replace(p, os.path.join(_cfg_dir(), "live_prev.csv"))
+            except Exception:
+                pass
             f = open(p, "w", encoding="utf-8", newline="")
             f.write("t,gx,gy,gz,ax,ay,az,angle\n")
             self._log = f
