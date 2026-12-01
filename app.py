@@ -237,6 +237,15 @@ class Steering:
         self._rewind = 0.0             # 待平滑撤销的积分角（度）
         self.still = False             # 当前是否判定为静止（UI 显示）
 
+        # 自动量程：没做过 ±90° 标定时，用两个静止平台之间的重力夹角
+        # 反推「积分角 → 真实角」的比例。真实转轴与配置权重轴常差几十度，
+        # 只靠积分会把 90° 算成 40~60°，转几圈就偏出几十度。
+        self.auto_span = False         # 由 App 在「未标定」时打开
+        self._park_g = None            # 当前静止平台的平均重力方向
+        self._park_n = 0
+        self._prev_park = None         # 上一个静止平台 (g, raw)
+        self._ratio = None             # 学到的比例估计
+
         # 重力参考校正
         self.g_ref = None              # 标定 0° 时的重力方向
         self._g_hist = []              # 最近重力样本（取平均抗抖动）
@@ -339,6 +348,11 @@ class Steering:
         self._win.clear()
         self._rewind = 0.0
         self._last_eval = 0.0
+        # 自动量程的平台记录也从头开始（标定前的位置没有参考价值）
+        self._park_g = None
+        self._park_n = 0
+        self._prev_park = None
+        self._ratio = None
         # 从这一刻开始累计运动，供 ±90° 标定时反推实际转角
         self._pca = [[0.0] * 3 for _ in range(3)]
         self._wsum = [0.0, 0.0, 0.0]
@@ -507,6 +521,18 @@ class Steering:
             self._g_hist.append(gn)
             if len(self._g_hist) > 200:
                 self._g_hist.pop(0)
+            # 静止平台：停住时把重力方向平均下来，离开时结算一次
+            if self.still:
+                if self._park_g is None:
+                    self._park_g = gn
+                    self._park_n = 1
+                else:
+                    self._park_n += 1
+                    k = 1.0 / min(400, self._park_n)
+                    self._park_g = _norm([self._park_g[i] + (gn[i] - self._park_g[i]) * k
+                                          for i in range(3)]) or self._park_g
+            elif self._park_n >= 150:
+                self._close_park()
         if self._ref_flash > 0.0:
             self._ref_flash = max(0.0, self._ref_flash - dt)
         if (self.g_ref is not None and len(self._g_hist) >= 5
@@ -535,6 +561,46 @@ class Steering:
         base = self.raw_zero if self.raw_zero is not None else 0.0
         self.angle_now = (self.raw - base) * self.scale
         self.turns = int(self.angle_now / 360.0)
+
+    def _close_park(self):
+        """一个静止平台结束：用与上一个平台的重力夹角学量程比例。
+
+        重力是绝对的：两个静止姿态之间的重力夹角就是真实转过的角度。
+        与这段时间的积分角一除，就得到「积分 → 真实」的比例 —— 它同时
+        吸收了转轴与配置权重轴的偏差（cosβ），不需要用户标 ±90°。
+        只在没做过量程标定时启用（auto_span），避免覆盖手动标定。
+        """
+        g = self._park_g
+        self._park_g = None
+        self._park_n = 0
+        if g is None or not self.auto_span:
+            return
+        prev = self._prev_park
+        self._prev_park = (g, self.raw)
+        if prev is None:
+            return
+        g0, raw0 = prev
+        dth = math.degrees(math.acos(
+            max(-1.0, min(1.0, _dot(g0, g)))))     # 0..180
+        dr = self.raw - raw0
+        if dr < 0:
+            dth = -dth
+        if abs(dth) < 25.0 or abs(dr) < 8.0 or abs(dth) > 165.0:
+            return                                  # 转得太少/太多，不学
+        ratio = dth / dr
+        if ratio <= 0 or not (0.3 <= ratio <= 3.2):
+            return                                  # 离谱的估计直接丢掉
+        self._ratio = (ratio if self._ratio is None
+                       else self._ratio + (ratio - self._ratio) * 0.3)
+        r = self._ratio
+        if abs(r - self.scale) <= 0.04 * abs(self.scale):
+            return
+        # 换比例时把原点一起换算，读数保持连续（不会突然跳一下）
+        cur = self.angle_now
+        self.scale = r
+        self.scale0 = r
+        if self.raw_zero is not None:
+            self.raw_zero = self.raw - cur / r
 
     def _apply_ref(self):
         """在参考姿态抹掉累积误差：k=0 修零位，k≠0 微量修量程比例。
@@ -873,6 +939,10 @@ class App(tk.Tk):
         sc = float(self.cfg["scale"])
         self.eng.scale = sc if SCALE_MIN <= abs(sc) <= SCALE_MAX else 1.0
         self.eng.scale0 = self.eng.scale      # 参考校正的限幅基准
+        # 配置里没有有效量程（≈1.0）⇒ 用户还没标过 ±90°。这时让引擎自己
+        # 用「两个静止姿态之间的重力夹角」学比例，否则积分角只有真实角的
+        # 一半左右（配置权重轴与真实转轴常差 40~60°），转几圈就全乱了。
+        self.eng.auto_span = abs(self.eng.scale - 1.0) < 0.02
         # 注意：raw 每次启动都从 0 开始积分，所以 origin 也必须是 0。
         # 若沿用上次保存的 origin，一开机就会显示一个很大的角度
         # （实测出现 -428°）。origin 只在本次会话的「标定 0°」时确定。
@@ -1079,6 +1149,8 @@ class App(tk.Tk):
 
         self.cfg["scale"] = eng.scale
         save_cfg(self.cfg)
+        if eng.valid_spans >= 1:
+            self.eng.auto_span = False     # 用户标了，就听标定的
 
         parts = []
         if eng.raw_zero is not None:
@@ -1190,6 +1262,20 @@ class App(tk.Tk):
             self.l_still.configure(text="已按重力参考校正零点", foreground=ACCENT)
         else:
             self.l_still.configure(text="")
+
+        # 量程提示：没标 ±90° 时角度只有真实角的一半左右（转轴与配置
+        # 权重轴常差 40~60°），转几圈就偏出几十度 —— 这是「用一会误差
+        # 很大」的主因，必须在界面上说清楚。
+        if self.eng.auto_span:
+            sc = abs(float(s.get("scale") or 1.0))
+            if sc < 1.02:
+                self.l_cal.configure(
+                    text="量程未标定 · 请标 0° 后再标 +90°（不标会越用越偏）",
+                    foreground=ERR)
+            else:
+                self.l_cal.configure(
+                    text="自动量程 ×%.3f（已自动学习；标 ±90° 更准）" % sc,
+                    foreground=ACCENT)
 
         self._draw_gauge(s["out"], s["angle"])
 
