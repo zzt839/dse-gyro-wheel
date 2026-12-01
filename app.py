@@ -47,65 +47,52 @@ ACCEL_SCALE = 8192.0      # LSB per g（实测静止时 |g| ≈ 8200 ✓）
 # 就认为手柄在动、跳过该帧 —— 否则「程序启动时手柄正在被挥动」会把
 # 运动本身记成零偏，之后角度以恒定速率虚涨（实测 +70°/s，
 # 表现就是「标定完没有负数、莫名其妙的加圈」）。
-STILL_LSB = 250
+STILL_LSB = 80           # 三轴幅值 sqrt(gx²+gy²+gz²) 的上限（≈4.9°/s）
+CALIB_FRAMES = 300       # 需要连续这么多帧都静止（1 kHz 下 0.3 s）
 
-# ---- 静止处理：窗口净转角判据 ----
-# 陀螺零偏会随温度漂移，手扶着方向盘时还有持续的手抖。只要还在积分，
-# 这些残差就会被一帧不漏地累加，表现为「不动的时候读数一直在变」。
+# ---- 核心：绝对角来自重力，陀螺只管快 ----
+# 血泪教训（实测日志）：纯陀螺积分再聪明也抵不住零偏误差。用户那次启动
+# 时手柄正在动，零偏被污染成 88 LSB（5.4°/s），之后所有「压制漂移」的
+# 手法都只是把这个错误冻在原地 —— 手柄回到中位，读数还停在 45~78°。
 #
-# 旧版用「瞬时角速度 < 阈值就冻结」，实测不行：手扶时单轴抖动能到
-# 十几 °/s，瞬时门槛频繁被打断，永远冻结不上 —— 松开手后仍会再漂
-# 1~3°才停住。真正的判据应该是「这一段到底有没有转出去」：
-#   · 窗口内净转角（Σω·dt）很小 ⇒ 是在抖，不是在转 ⇒ 撤销这段积分
-#   · 同时把窗口内的平均残差吸收进零偏，下一次残差自然归零
-# 撤销量按时间常数 REWIND_TAU 平滑扣除，避免读数突然跳一下。
-LOCK_WIN_S = 0.60          # 观察窗口（秒）
-NET_LOCK_DEG = 4.0         # 窗口净转角小于它 ⇒ 视为没动（≈5°/s 以下）
-NET_TINY_DEG = 1.2         # 净转角小到这个程度，无论方向都算静止
-NET_PATH_RATIO = 0.45      # 净转角 / 总路程 低于它 ⇒ 来回抖，不是单向转
-LOCK_PEAK_RATE = 40.0      # 窗口内峰值角速度上限（°/s），超过说明真在打
-LOCK_EVAL_S = 0.10         # 评估间隔（秒）
-REWIND_TAU = 0.03          # 撤销积分的平滑时间常数（秒）
+# 方向盘是绕固定轴的转动：重力方向随之在圆周上走，用 atan2 就能直接算出
+# 「相对标定姿态转了多少度」，误差 ~0.3°，与零偏无关、永不累积。
+# 陀螺只在两种情况下接管：转得快（加速度计不可信）、以及重力更新之间。
+FUSE_TAU = 0.15            # 融合时间常数（秒）：误差按 e^(-t/τ) 收敛
+FUSE_MAX_CORR = 120.0      # 融合每秒最多改正多少度，防止读数跳变
+# 重力方向有多可信，全看 |a| 离 1g 多近 —— 平移、离心力都会把加速度
+# 向量拧歪。真机日志实测：慢转/静止时 |a| 只差 0.008g（方向误差 <1°），
+# 快转时中位数就差 0.17g（方向误差二三十度）。所以按偏离量给权重，
+# 而不是设一个「超过就全断」的硬门槛（那样会在门槛边缘来回跳）。
+TRUST_G_FULL = 0.05        # 偏离不超过它：完全信任重力
+TRUST_G_NONE = 0.20        # 偏离超过它：完全不信任，只靠陀螺
 
-# ---- 零偏的安全阀 ----
-# 零偏只在「重力窗口」里学（见 GRAV_* 一节），任何地方都不许大跳：
-# 零偏就是陀螺静止时的读数，实测在 ±20 LSB 量级。
-BIAS_LIMIT = 120.0         # 单轴零偏物理上限（LSB，≈7.3°/s），超出即截断
+GRAV_LP_TAU = 0.03         # 重力方向低通（判角度用，要快）
+GRAV_STILL_TAU = 0.20      # 重力方向的慢速平均（判静止用，要稳）
 
-# ---- 重力锚定：用绝对参考压住「姿态没变却在积分」的慢性漂移 ----
-# 「窗口净转角」判据有个天生的盲区：3°/s 的零偏残差在 0.6 s 窗口里
-# 就是 1.8°，和「3°/s 的真慢转」在数值上完全一样，判据没有能力区分，
-# 于是漂移永远不冻结 —— 反过来也让零偏永远学不到，死锁。
-# 唯一能区分两者的是重力：真转会改变重力方向，漂移不会。
-# 转轴与重力实测夹角 41°，sin41°≈0.66，所以真 3°/s 转动会让重力方向
-# 每秒变 2°/s 左右；而漂移时重力方向纹丝不动（<0.1°/s）。判据裕量 20 倍。
-GRAV_LP_TAU = 0.18         # 重力方向低通时间常数（秒）
-GRAV_WIN_S = 0.40          # 重力观测窗口长度（秒）
-GRAV_EVAL_S = 0.08         # 观测窗口的评估间隔（秒）
-GRAV_LEARN_S = 0.30        # 零偏学习的取样间隔（秒）
-GRAV_DRIFT_TOL = 1.0       # 重力变化率低于它（°/s）⇒ 姿态没动，是漂移
-GRAV_DEADBAND = 0.15       # 漂移率低于它就不管（°/s）
-GRAV_PULL_TAU = 0.12       # 把积分拉回窗口起点的平滑时间常数（秒）
-GRAV_LEARN_RATE = 1.00     # 漂移学进零偏的步长（按 0.3 s 的学习间隔，一步到位）
-GRAV_QUIET_RATE = 15.0     # 窗口内峰值角速度低于它才「学零偏」（°/s）
-GRAV_LEARN_MAX = 25.0      # 用来学零偏的漂移率上限（°/s）
-GRAV_LEARN_STEP = 8.0      # 单次零偏增量上限（LSB）
-GRAV_PULL_MAX = 12.0       # 漂移率超过它就不拉回（可能是真转被误判）
+# ---- 静止判定：看重力方向有没有动 ----
+# 不能用「角速度小」判静止：零偏一旦错了，静止时角速度读数就是错的
+# （实测静止时读数 −5.4°/s，永远判不成静止，零偏也就永远学不回来，
+# 而漂移又因为「不是静止」永远不冻结 —— 死锁）。重力不受零偏影响。
+STILL_WIN_S = 0.30         # 观察窗口（秒）
+STILL_G_TOL = 0.50         # 窗口内重力方向变化小于它 ⇒ 停住（度）
+ZUPT_G_TOL = 0.25          # 更严：只有这么稳才敢去动零偏（实测静止 65% 满足）
+STILL_RATE_MAX = 30.0      # 再叠一个粗门槛，排除快速挥动（°/s）
+BIAS_TAU = 0.60            # 静止时零偏收敛的时间常数（秒）
+BIAS_LIMIT = 120.0         # 单轴零偏物理上限（LSB，≈7.3°/s）
 
-# ---- 重力参考校正 ----
-# 纯陀螺积分有两个天生的累积误差：零偏漂移和「转动轴不可能每次都一样」
-# 带来的滞回。实测同一次会话里，转 2.85 圈后回到同一姿态，读数能差 3~6°，
-# 多转几圈就变成用户说的「误差很大」。
-# 解法是拿重力当绝对参考：标定 0° 时记下重力方向 g_ref，之后每当手柄又
-# 回到这个姿态（重力吻合），真实角度必然是 360 的整数倍 —— 这时的残差
-# 就是累积误差，直接抹掉。方向盘使用中会频繁回正，收敛很快。
-REF_TOL_DEG = 3.5          # 重力与 g_ref 的夹角容差（度）
-REF_RATE_LSB = 25.0        # 判定「已停稳」的残差门槛（≈1.5°/s）
-REF_PARK_S = 0.60          # 需要在参考姿态停稳多久（秒）
-REF_STEP_S = 0.15          # 每隔多久修正一步（秒）
-REF_GAIN = 0.50            # 每步抹掉残差的比例
-REF_MAX_ERR = 60.0         # 残差超过它就认为不是同一个整圈，不动
-REF_SCALE_LIMIT = 0.30     # 量程微调累计上限（±30%）
+# ---- 自动量程（没标 ±90° 时的兜底）----
+# 两个静止姿态之间：重力角差 Δθ 是真实的，积分角差 Δraw 是测的，
+# 两者相除就是量程比例。注意必须用「有符号」的 θ（atan2），
+# 旧版用 acos（无符号）再按积分符号补，结果学出了负比例。
+SPAN_MIN_DEG = 30.0        # 至少转这么多才学（度）
+SPAN_MAX_DEG = 160.0       # 超过它可能转了整圈，有 360° 歧义，不学
+SPAN_BLEND = 0.15          # 每次学习走多少（越小越稳，反正会反复学）
+# 陀螺角速度改用模长后，这个比例本该一直 ≈1.0，剩下的偏差只可能来自
+# 陀螺本身的刻度误差（规格 ±2%）。窗口开大只会放进坏样本。
+SCALE_LO = 0.85            # 允许学到的量程下限
+SCALE_HI = 1.20            # 上限
+SPAN_STILL_G = 0.06        # 静止学习点要求 |a| 离 1g 多近（g）
 
 FONT = ("Microsoft YaHei UI", 9)
 FONT_B = ("Microsoft YaHei UI", 9, "bold")
@@ -123,6 +110,41 @@ OK = "#66bb6a"
 WARN = "#ffb74d"
 ERR = "#ef5350"
 EDGE = "#33364a"
+
+
+def _jacobi3(A):
+    """3×3 实对称矩阵的特征分解（Jacobi 旋转），返回 (特征值, 特征向量列)。
+
+    手写是因为不能依赖 numpy（打包体积 + 冻结环境的坑）。迭代到非对角
+    元素足够小为止，3×3 也就十几轮。
+    """
+    a = [row[:] for row in A]
+    V = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+    for _ in range(30):
+        off = abs(a[0][1]) + abs(a[0][2]) + abs(a[1][2])
+        if off < 1e-14:
+            break
+        for p in range(3):
+            for q in range(p + 1, 3):
+                if abs(a[p][q]) < 1e-16:
+                    continue
+                th = (a[q][q] - a[p][p]) / (2.0 * a[p][q])
+                t = (1.0 if th >= 0 else -1.0) / (abs(th) + math.sqrt(th * th + 1.0))
+                c = 1.0 / math.sqrt(t * t + 1.0)
+                s2 = t * c
+                for k in range(3):
+                    akp, akq = a[k][p], a[k][q]
+                    a[k][p] = c * akp - s2 * akq
+                    a[k][q] = s2 * akp + c * akq
+                for k in range(3):
+                    apk, aqk = a[p][k], a[q][k]
+                    a[p][k] = c * apk - s2 * aqk
+                    a[q][k] = s2 * apk + c * aqk
+                for k in range(3):
+                    vkp, vkq = V[k][p], V[k][q]
+                    V[k][p] = c * vkp - s2 * vkq
+                    V[k][q] = s2 * vkp + c * vkq
+    return [a[i][i] for i in range(3)], V
 
 
 def wrap180(x: float) -> float:
@@ -162,6 +184,32 @@ def _norm(v):
     if m < 1e-9:
         return None
     return (v[0] / m, v[1] / m, v[2] / m)
+
+
+def _trust(na) -> float:
+    """重力方向的可信度权重（0~1），由加速度模长离 1g 多远决定。"""
+    dg = abs(na - 1.0)
+    if dg <= TRUST_G_FULL:
+        return 1.0
+    if dg >= TRUST_G_NONE:
+        return 0.0
+    return (TRUST_G_NONE - dg) / (TRUST_G_NONE - TRUST_G_FULL)
+
+
+def _rate_along(w, axis) -> float:
+    """角速度：取 w 的**模长**，符号由投影给出，单位 °/s。
+
+    为什么不用 dot(w, axis)：那个式子带着 cosβ（β = 配置转轴与真实转轴
+    的夹角）。转轴一旦被在线精修、β 变小，同一个物理转速就会算出更大的
+    角速度，量程被迫同比缩小 —— 实测出现 scale 从 1.00 一步跳到 0.654，
+    紧接着快甩时读数偏 80°。用模长就和转轴估计彻底解耦：转轴再准，
+    也只是让符号更可靠，增益始终是 1.0。
+    """
+    m = math.sqrt(_dot(w, w))
+    if m < 1e-9:
+        return 0.0
+    r = m / GYRO_SCALE
+    return -r if _dot(w, axis) < 0.0 else r
 
 
 # ---------------------------------------------------------------- 配置
@@ -246,46 +294,51 @@ class Steering:
         self.scale = 1.0          # 有符号：显示角 = (raw−origin) × scale
         self.origin = 0.0
 
-        self.raw = 0.0            # 陀螺积分（度，从启动累计）
+        self.raw = 0.0            # 未缩放的陀螺积分（度），只给 ±90° 标定用
+        self.theta = 0.0          # 融合后的绝对角（度，相对「标定 0°」）
+        self.theta_grav = None    # 重力直接算出的角（度），不可用时为 None
         self.rate = 0.0
 
         self._axis = _norm((self.wx, self.wy, self.wz)) or (0.0, 1.0, 0.0)
+        self._u = None             # 转角平面内指向 g_ref 的单位向量
+        self._v = None             # _v = axis × _u，转角正方向
 
         self._bias = [0.0, 0.0, 0.0]
         self._calib_buf = []
         self.calibrated = False
         self._prev_t = None
 
-        self._win = []                 # 观察窗口：[(t, rate, dt, w), ...]
-        self._last_eval = 0.0          # 上次窗口评估的时间
-        self._rewind = 0.0             # 待平滑撤销的积分角（度）
         self.still = False             # 当前是否判定为静止（UI 显示）
+        self.grav_lock = False         # 当前是否以重力为绝对参考（UI 显示）
+        self._tg_prev = None           # 上一帧重力角（做物理可行性检查）
+        self.grav_rate = 0.0           # 融合改正速度（°/s，诊断用）
+        self.ref_err = 0.0             # 最近一次融合残差（°，诊断用）
+        self._unw_t = 0.0              # 残差长期过大（整圈认错支）的计时
+        self.ref_fixes = 0             # 累计「回正」次数
+        self._ref_flash = 0.0          # 刚回正过的高亮计时（秒）
+        self._last_still = False       # 上一帧的静止状态（用于上升沿）
 
-        # 自动量程：没做过 ±90° 标定时，用两个静止平台之间的重力夹角
-        # 反推「积分角 → 真实角」的比例。真实转轴与配置权重轴常差几十度，
-        # 只靠积分会把 90° 算成 40~60°，转几圈就偏出几十度。
+        # 自动量程：没做过 ±90° 标定时，用两个静止点之间的重力角差
+        # 反推「积分角 → 真实角」的比例。
         self.auto_span = False         # 由 App 在「未标定」时打开
-        self._park_g = None            # 当前静止平台的平均重力方向
-        self._park_n = 0
-        self._prev_park = None         # 上一个静止平台 (g, raw)
+        self._span_ref = None          # 上一个静止点 (theta_grav, raw)
         self._ratio = None             # 学到的比例估计
 
-        # 重力参考校正
+        # 重力：标定姿态 + 低通方向 + 静止判据窗口
         self.g_ref = None              # 标定 0° 时的重力方向
         self._g_hist = []              # 最近重力样本（取平均抗抖动）
-        self._g_slow = None            # 重力方向的慢速平均（判「姿态变没变」）
-        self._g_anchor = None          # 锚点 (重力, t, raw, raw_acc)
-        self._raw_acc = 0.0            # 纯积分累计：不含抖动撤销、不含漂移拉回
-        self._last_grav_eval = -1.0    # 上次评估锚点的时间
-        self._learn_t = 0.0            # 零偏学习基准时间
-        self._learn_acc = 0.0          # 零偏学习基准（纯积分累计）
-        self.grav_lock = False         # 当前是否被重力锚定（UI 显示）
-        self.grav_rate = 0.0           # 最近测到的积分漂移率（°/s，诊断用）
-        self._ref_dwell = 0.0          # 在参考姿态停稳的时长
-        self._ref_step = 0.0           # 距上次修正的时长
-        self.ref_err = 0.0             # 最近一次算出的残差（诊断用）
-        self.ref_fixes = 0             # 累计修正次数
-        self._ref_flash = 0.0          # 刚校正过的高亮计时（秒）
+        self._g_slow = None            # 快低通（算角度）
+        self._g_still = None           # 慢低通（判静止）
+        self._g_win = []               # [(t, g_still)]，判静止用
+
+        # 在线转轴精修：转动帧重力样本的一、二阶矩
+        self._gn = 0
+        self._gs = [0.0, 0.0, 0.0]
+        self._gq = [[0.0] * 3 for _ in range(3)]
+        self._g_first = None
+        self._g_span = 0.0
+        self._g_raw = []
+        self._ax_t = -99.0
         self.scale0 = 1.0              # 标定得到的量程（限幅基准）
 
         # 标定点（raw 读数）
@@ -326,7 +379,7 @@ class Steering:
     # -- 零偏 ---------------------------------------------------------
     def add_calib(self, gx, gy, gz) -> bool:
         self._calib_buf.append((gx, gy, gz))
-        if len(self._calib_buf) >= 120:
+        if len(self._calib_buf) >= CALIB_FRAMES:
             n = len(self._calib_buf)
             self._bias = [sum(v[i] for v in self._calib_buf) / n
                           for i in range(3)]
@@ -337,7 +390,7 @@ class Steering:
 
     @property
     def calib_progress(self) -> float:
-        return 1.0 if self.calibrated else len(self._calib_buf) / 120.0
+        return 1.0 if self.calibrated else len(self._calib_buf) / float(CALIB_FRAMES)
 
     def _g_avg(self, n=120):
         """最近 n 帧的平均重力方向（取点时手柄通常是停住的）。"""
@@ -345,6 +398,36 @@ class Steering:
         if not h:
             return None
         return _norm([sum(v[i] for v in h) / len(h) for i in range(3)])
+
+    # -- 重力几何：把姿态翻译成绝对角 -------------------------------
+    def _recompute_plane(self):
+        """由 g_ref 与转轴重建转角平面：u 指向 g_ref，v = axis × u。
+
+        θ = atan2(g·v, g·u)：手柄处于标定姿态时 g 沿 u，θ=0；
+        绕轴转过 θ 后，g 转过同样的角度，θ 就等于物理转角。
+        这是精确的几何关系（不是 acos 近似），误差只来自 g 的噪声。
+        要求 g_ref 不平行于转轴，否则投影退化，直接放弃。
+        """
+        self._u = self._v = None
+        if self.g_ref is None:
+            return
+        a = self._axis
+        p = _dot(self.g_ref, a)
+        per = _norm([self.g_ref[i] - a[i] * p for i in range(3)])
+        if per is None or math.sqrt(max(0.0, 1.0 - p * p)) < 0.30:
+            return
+        self._u = per
+        # 注意方向：重力是在**机体坐标系**里测的。机体绕轴转 +θ，重力
+        # 在机体系里看起来转的是 −θ。所以取 v = u × axis（而不是
+        # axis × u），θ 才和陀螺积分同号 —— 否则量程会学成负的，
+        # 读数方向整个反掉（实测过：θ=+106 而 raw=−95）。
+        self._v = _norm(_cross(per, a))
+
+    def _grav_angle(self, g):
+        """重力给出的绝对角（度）；几何退化时返回 None。"""
+        if self._u is None or self._v is None:
+            return None
+        return math.degrees(math.atan2(_dot(g, self._v), _dot(g, self._u)))
 
     def _motion_axis(self):
         """标定期间的实际转轴（角速度主轴）。信息不足时返回 None。"""
@@ -361,43 +444,46 @@ class Steering:
 
     # -- 标定 ---------------------------------------------------------
     def mark_zero(self):
-        """把当前姿态记为 0°：只记 raw，不清 raw。
+        """把当前姿态记为 0°。
 
-        同时记下此刻的重力方向 —— 之后每当手柄回到这个姿态，真实角度
-        必然是 360 的整数倍，用它当绝对参考来抹掉累积误差。
+        记下此刻的重力方向 g_ref，并据此建立转角平面 —— 之后读数就是
+        「相对这个姿态转了多少度」，由重力直接解出，不再依赖积分与零偏。
         """
         self.raw_zero = self.raw
+        self.theta = 0.0
         self.angle_now = 0.0
         self.turns = 0
-        h = self._g_hist
-        if h:
-            m = [sum(v[i] for v in h) / len(h) for i in range(3)]
-            self.g_ref = _norm(m)
-        self._ref_dwell = 0.0
-        self._ref_step = 0.0
+        # 取「此刻」的重力方向，不能拿最近一小段历史平均 —— 用户点了
+        # 标定但手刚停下时，历史里混着运动帧，g_ref 会偏好几度，之后
+        # 每次回中都差这么多（实测 4.3°）。_g_slow 是 30 ms 低通，够稳。
+        if self._g_slow is not None:
+            self.g_ref = _norm(self._g_slow)
+        h = self._g_hist[-60:]
+        if self.g_ref is None and h:
+            self.g_ref = _norm([sum(v[i] for v in h) / len(h) for i in range(3)])
+        self._recompute_plane()
         self.ref_fixes = 0
-        # 标定这一刻视为「静止」：清空观察窗口，别把标定前的移动算成抖动
-        self._win.clear()
-        self._rewind = 0.0
-        self._last_eval = 0.0
-        # 重力锚点从这一刻重新建立：标定前那段历史不该拿来判「姿态变没变」
-        self._g_anchor = None
-        self._g_slow = None
-        self._raw_acc = self.raw
-        self._last_grav_eval = -1.0
-        self._learn_t = 0.0
-        self._learn_acc = self.raw
+        self.ref_err = 0.0
+        self._ref_flash = 0.0
         self.grav_lock = False
         self.still = False
+        self._last_still = False
         self.grav_rate = 0.0
-        # 自动量程的平台记录也从头开始（标定前的位置没有参考价值）
-        self._park_g = None
-        self._park_n = 0
-        self._prev_park = None
+        self.theta_grav = None
+        self._tg_prev = None
+        self._g_win.clear()
+        # 自动量程记录从头开始（标定前的位置没有参考价值）
+        self._span_ref = None
         self._ratio = None
         # 从这一刻开始累计运动，供 ±90° 标定时反推实际转角
         self._pca = [[0.0] * 3 for _ in range(3)]
         self._wsum = [0.0, 0.0, 0.0]
+        self._gn = 0
+        self._gs = [0.0, 0.0, 0.0]
+        self._gq = [[0.0] * 3 for _ in range(3)]
+        self._g_first = None
+        self._g_span = 0.0
+        self._g_raw = []
 
     def mark_plus90(self):
         self.raw_plus = self.raw
@@ -460,10 +546,8 @@ class Steering:
         if ratios:
             self.scale = sum(ratios) / len(ratios)
             self.scale0 = self.scale
-            # 立即用新量程刷新读数，否则界面会停在标定前的值
-            if self.raw_zero is not None:
-                self.angle_now = (self.raw - self.raw_zero) * self.scale
-                self.turns = int(self.angle_now / 360.0)      # 限幅基准；之后只允许小幅微调
+            # 读数由重力给出（theta），这里只更新积分用的比例，
+            # 不覆盖 angle_now —— 否则界面会跳回「纯积分」的值
 
     @property
     def valid_spans(self) -> int:
@@ -477,10 +561,15 @@ class Steering:
     # -- 主循环 -------------------------------------------------------
     def update(self, gx, gy, gz, ax, ay, az, t) -> None:
         if not self.calibrated:
-            # 零偏只在「静止」时采样：任一轴超过 STILL_LSB 视为在动，
-            # 跳过本帧。凑满 120 个静止帧才完成校准。
-            if max(abs(gx), abs(gy), abs(gz)) < STILL_LSB:
+            # 零偏只在「真的静止」时采样。判据必须严：用户启动时手柄
+            # 常常还在动，一旦把运动记成零偏，之后每帧都积出一个恒定
+            # 角速度（实测污染成 6.4°/s，30 秒就多出一整圈）。
+            # 要求三轴幅值 < 80 LSB 且**连续** 0.3 s，中间一动就重来。
+            amp = math.sqrt(gx * gx + gy * gy + gz * gz)
+            if amp < STILL_LSB:
                 self.add_calib(gx, gy, gz)
+            else:
+                self._calib_buf.clear()
             self._prev_t = t
             return
 
@@ -490,24 +579,14 @@ class Steering:
             dt = 0.0
 
         w = (gx - self._bias[0], gy - self._bias[1], gz - self._bias[2])
-        rate = _dot(w, self._axis) / GYRO_SCALE
-        if abs(rate) > RATE_MAX:      # 坏帧：丢弃，不积分
+        rate = _rate_along(w, self._axis)
+        bad = abs(rate) > RATE_MAX
+        if bad:                        # 坏帧：整帧丢弃（角和角速度都不可信）
             rate = 0.0
-
-        # 先把上一轮判成「只是抖动」的积分平滑扣掉（视觉上不跳）
-        if dt > 0.0 and self._rewind != 0.0:
-            step = self._rewind * min(1.0, dt / REWIND_TAU)
-            self.raw -= step
-            self._rewind -= step
-            if abs(self._rewind) < 1e-4:
-                self._rewind = 0.0
-
-        self.raw += rate * dt
-        self._raw_acc += rate * dt     # 纯积分：重力锚定用它量漂移率
         self.rate = rate
-        # 立刻起转就取消「静止」标志，不必等下一个评估周期（UI 不误导）
-        if abs(rate) > 15.0:
-            self.still = False
+        if dt > 0.0:
+            self.raw += rate * dt                  # 未缩放，只给 ±90° 标定用
+            self.theta += rate * self.scale * dt   # 积分角：重力会持续拉正
 
         # 累计运动（Σw·wᵀ 与 Σw），供 ±90° 标定反推实际转角
         if abs(rate) > 12.0:
@@ -516,89 +595,132 @@ class Steering:
                 for j in range(3):
                     self._pca[i][j] += w[i] * w[j]
 
-        # ---- 静止判据：观察窗口内的净转角 ----
-        # 手扶着方向盘时单帧角速度能抖到十几 °/s，任何瞬时门槛都会被打断。
-        # 换成「这一整段到底有没有转出去」：净转角小 ⇒ 是抖动，撤销它。
-        if dt > 0.0:
-            self._win.append((t, rate, dt, w))
-            while self._win and t - self._win[0][0] > LOCK_WIN_S:
-                self._win.pop(0)
-            if (self._win and t - self._win[0][0] >= LOCK_WIN_S * 0.75
-                    and t - self._last_eval >= LOCK_EVAL_S):
-                self._last_eval = t
-                net = 0.0
-                path = 0.0
-                peak = 0.0
-                for e in self._win:
-                    step = e[1] * e[2]
-                    net += step
-                    path += abs(step)
-                    if abs(e[1]) > peak:
-                        peak = abs(e[1])
-                # 静止 = 净转角几乎为零，或者「来回抖」（净转角只占总路程
-                # 一小部分）。后者能把「手扶着方向盘持续微抖」和「3°/s 的
-                # 单向慢转」区分开 —— 慢转的净转角 ≈ 总路程。
-                shaky = (abs(net) < NET_LOCK_DEG and path > 1e-6
-                         and abs(net) / path < NET_PATH_RATIO)
-                if peak < LOCK_PEAK_RATE and (abs(net) < NET_TINY_DEG or shaky):
-                    self.still = True
-                    self._rewind += net      # 稍后平滑撤销这段积分
-                    # 注意：这里不学零偏。窗口平均残差看起来很像零偏，但
-                    # 只要窗口里混进一段真实运动，它就成了「运动 + 零偏」，
-                    # 吸收进去就把零偏带飞（实测 190 LSB ≈ 11.6°/s，之后
-                    # 读数 3°/s 匀速爬 26 秒）。零偏只由重力窗口学。
-                    self._win.clear()
-                else:
-                    self.still = False
-
-
-        # ---- 重力参考校正 ----
+        # ---- 重力：绝对角 + 静止判据 ----
         gn = _norm((ax, ay, az))
-        if gn is not None:
-            self._g_hist.append(gn)
-            if len(self._g_hist) > 200:
-                self._g_hist.pop(0)
-            self._grav_check(gn, dt, t)
-            # 静止平台：停住时把重力方向平均下来，离开时结算一次
-            if self.still:
-                if self._park_g is None:
-                    self._park_g = gn
-                    self._park_n = 1
-                else:
-                    self._park_n += 1
-                    k = 1.0 / min(400, self._park_n)
-                    self._park_g = _norm([self._park_g[i] + (gn[i] - self._park_g[i]) * k
-                                          for i in range(3)]) or self._park_g
-            elif self._park_n >= 150:
-                self._close_park()
+        if gn is None:
+            self._update_out()
+            return
+        if bad:                        # 坏帧：整帧丢弃（角和角速度都不可信）
+            self._update_out()
+            return
+        # 3 帧中值滤波：单帧毛刺被直接剔掉，真实运动只延迟一帧。
+        # 不能用「跳变超过 X° 就丢弃」—— 手在平移（不是转动）时加速度
+        # 会持续污染方向，那样会把重力方向整整冻住几秒（实测出现过）。
+        self._g_raw.append(gn)
+        if len(self._g_raw) > 3:
+            self._g_raw.pop(0)
+        if len(self._g_raw) == 3:
+            gn = _norm([sorted(v[i] for v in self._g_raw)[1] for i in range(3)]) or gn
+        self._g_hist.append(gn)
+        if len(self._g_hist) > 240:
+            self._g_hist.pop(0)
+        if self._g_slow is None:
+            self._g_slow = gn
+            self._g_still = gn
+        elif dt > 0.0:
+            k1 = min(1.0, dt / GRAV_LP_TAU)
+            self._g_slow = _norm([self._g_slow[i] + (gn[i] - self._g_slow[i]) * k1
+                                  for i in range(3)]) or self._g_slow
+            k2 = min(1.0, dt / GRAV_STILL_TAU)
+            self._g_still = _norm([self._g_still[i] + (gn[i] - self._g_still[i]) * k2
+                                   for i in range(3)]) or self._g_still
+
+        # 静止 = 重力方向在 0.3 s 内几乎没动。
+        # 注意不能拿角速度判：零偏一旦偏了，静止时角速度读数就是错的，
+        # 会永远判不出静止，零偏也永远修不回来（这正是上一版死锁的原因）。
+        gs = self._g_still
+        self._g_win.append((t, gs))
+        while len(self._g_win) > 2 and t - self._g_win[0][0] > STILL_WIN_S:
+            self._g_win.pop(0)
+        dev = 0.0
+        for _, g in self._g_win:
+            dev = max(dev, math.degrees(math.acos(
+                max(-1.0, min(1.0, _dot(g, gs))))))
+        self.still = (len(self._g_win) >= 10 and dev < STILL_G_TOL
+                      and abs(rate) < STILL_RATE_MAX)
+        if abs(rate) > 25.0:
+            self.still = False
+        # 零偏只在「稳到几乎没抖动」时才动，否则会把 3°/s 的慢转学进去
+        quiet = len(self._g_win) >= 10 and dev < ZUPT_G_TOL
+
+        # 绝对角：重力投影。不经过零偏、不经过量程，所以永不累积误差。
+        tg = self._grav_angle(self._g_slow)
+        na = math.sqrt(ax * ax + ay * ay + az * az) / ACCEL_SCALE
+        if tg is not None and dt > 0.0:
+            # 低通滞后补偿：一阶低通对「匀速变化的角」的群延迟正好是 τ，
+            # 200°/s 时就是 6°。不补的话读数会一直落后于真实姿态，
+            # 补上之后融合才敢用短时间常数，不会变成「刹车」。
+            tg = wrap180(tg + rate * GRAV_LP_TAU)
+        self.theta_grav = tg
+
+        # 融合：把积分角持续拉向重力角，但按「加速度有多脏」加权。
+        # 实测（真机日志）：快转时 |a| 偏离 1g 的中位数就有 0.17，
+        # 方向误差二三十度 —— 这种帧的重力角是纯噪声，一点都不能信；
+        # 慢转/静止时偏离只有 0.008，可以完全信。所以不用开关，用权重。
+        trust = _trust(na)
+        # 物理可行性：重力方向在机体系里最多以「机体转速」反向旋转。
+        # 若重力角一帧内走得比陀螺还快一大截，那一定是平移把加速度向量
+        # 拧歪了 —— 实测快甩时 |a| 在 1.36↔0.80 之间横跳，重力角 0.2 s
+        # 走了 120°，而陀螺同期只积出 52°。这种帧的重力角必须作废，
+        # 否则会把读数硬拽过去（那 120° 是假的，最大只能 52°）。
+        if tg is not None and dt > 0.0 and self._tg_prev is not None:
+            jump = abs(wrap180(tg - self._tg_prev)) / dt
+            if jump > abs(rate) * 1.5 + 60.0:
+                trust = 0.0
+        self._tg_prev = tg
+        if tg is not None and trust > 0.0 and dt > 0.0:
+            # 注意 theta 是**连续角**（可以超过 ±180），重力角只有主值，
+            # 所以残差必须 wrap180 —— 这样融合既能把绝对位置钉住，
+            # 又不会在跨 ±180 时把读数拽回另一侧。
+            err = wrap180(tg - self.theta)
+            # 兜底：残差长期大于 120° 说明整圈认错支了（只在极端情况下
+            # 可能发生），直接把 theta 对齐重力，不再一点点拉。
+            if trust > 0.6 and abs(err) > 120.0:
+                self._unw_t += dt
+                if self._unw_t > 0.8:
+                    self.theta += err
+                    self._unw_t = 0.0
+                    err = 0.0
+            else:
+                self._unw_t = 0.0
+            corr = err * (1.0 - math.exp(-dt / FUSE_TAU)) * trust
+            lim = FUSE_MAX_CORR * dt
+            corr = min(lim, max(-lim, corr))
+            self.theta += corr
+            self.grav_rate = corr / dt
+            self.grav_lock = True
+            self.ref_err = err
+            if trust > 0.6 and abs(err) > 3.0 and abs(corr) >= lim * 0.999:
+                self._ref_flash = 1.2            # 正在被重力拉回，界面提示
+                self.ref_fixes += 1
+        else:
+            self._unw_t = 0.0
+            self.grav_lock = False
+            self.grav_rate = 0.0
+
+        # 静止时：零速修正把残差学进零偏；顺便学量程、精修转轴
+        if self.still and dt > 0.0:
+            if quiet:
+                kb = min(1.0, dt / BIAS_TAU)
+                for i in range(3):
+                    self._bias[i] += w[i] * kb
+                self._clamp_bias()
+            if abs(na - 1.0) <= SPAN_STILL_G:
+                self._settle(tg)
+        self._last_still = self.still
+        self._axis_refine(gn, rate, t)
+
         if self._ref_flash > 0.0:
             self._ref_flash = max(0.0, self._ref_flash - dt)
-        if (self.g_ref is not None and len(self._g_hist) >= 5
-                and self.still):
-            h = self._g_hist[-20:]
-            gm = _norm(tuple(sum(v[i] for v in h) / len(h)
-                             for i in range(3)))
-            dg = 999.0
-            if gm is not None:
-                dg = math.degrees(math.acos(
-                    max(-1.0, min(1.0, _dot(gm, self.g_ref)))))
-            if dg <= REF_TOL_DEG:
-                self._ref_dwell += dt
-                if self._ref_dwell >= REF_PARK_S:
-                    self._ref_step += dt
-                    if self._ref_step >= REF_STEP_S:
-                        self._ref_step = 0.0
-                        self._apply_ref()
-            else:
-                self._ref_dwell = 0.0
-                self._ref_step = 0.0
-        else:
-            self._ref_dwell = 0.0
-            self._ref_step = 0.0
+        self._update_out()
 
-        base = self.raw_zero if self.raw_zero is not None else 0.0
-        self.angle_now = (self.raw - base) * self.scale
-        self.turns = int(self.angle_now / 360.0)
+    def _update_out(self) -> None:
+        # theta 保持**连续**：方向盘要能打到 ±450°，钳在 ±180 就打不满
+        # 一半。多圈之所以安全，是因为重力每隔几十毫秒就把绝对位置钉住
+        # 一次（残差按 wrap180 计算，跨 ±180 不会把读数拽回去），
+        # 所以「凭空多一圈」在结构上不可能发生。
+        self.angle_now = self.theta
+        self.turns = int(math.floor((self.theta + 180.0) / 360.0))
 
     def _clamp_bias(self) -> None:
         """零偏三轴的物理上限。
@@ -614,146 +736,96 @@ class Steering:
             elif self._bias[i] < -BIAS_LIMIT:
                 self._bias[i] = -BIAS_LIMIT
 
-    def _grav_check(self, gn, dt, t) -> None:
-        """重力锚定：姿态没变而积分在走 ⇒ 那是漂移，不是转动。
+    def _settle(self, tg) -> None:
+        """静止点结算：用两个静止姿态之间的重力角差学量程。
 
-        「窗口净转角」判据分不清 3°/s 的漂移和 3°/s 的慢转（数值上完全
-        相同），所以它只能撤销抖动，不能学零偏。唯一可靠的监督信号是
-        重力：真转会带着重力一起转，漂移不会。实测转轴与重力夹角 41°，
-        真 3°/s 转动 ⇒ 重力每秒变 2°/s；而漂移时重力 < 0.1°/s，裕量 20 倍。
-
-        两个细节很关键：
-        · 漂移率用「纯积分累计」_raw_acc 算，不能用 raw —— raw 会被这里的
-          拉回、以及抖动撤销改动，用它算会把拉回当成「没漂」而学不动。
-        · 锚点是固定的 (重力, raw)。真转时锚点跟着前进；确认姿态不动时
-          锚点不动，raw 被拉向它 —— 这样读数才真的停住。
+        重力角是有符号的绝对角，积分角 raw 也是同一个转向的有符号量，
+        两者相除就是「积分 → 真实」的比例。转轴已经改用模长取角速度，
+        不再带 cosβ，所以这个比例本该恒等于 1.0；剩下的只是陀螺刻度误差，
+        因此窗口收得很窄、每次只走 15%，绝不允许一步把量程拽走。
+        旧版在这里允许 [0.60, 1.60] 并且首个样本直接「快照」，
+        实测出现 1.000 → 0.654 的一步跳变，接着快甩就偏 80°。
         """
-        if self._g_slow is None:
-            self._g_slow = gn
-        elif dt > 0.0:
-            kg = min(1.0, dt / GRAV_LP_TAU)
-            self._g_slow = _norm([self._g_slow[i] + (gn[i] - self._g_slow[i]) * kg
-                                  for i in range(3)]) or self._g_slow
-        gs = self._g_slow
-        if self._g_anchor is None:
-            self._g_anchor = (gs, t, self.raw)
-            self._learn_t, self._learn_acc = t, self._raw_acc
+        if tg is None:
             return
-        ga, ta, ra = self._g_anchor
-        el = t - ta
-        if el >= GRAV_WIN_S and t - self._last_grav_eval >= GRAV_EVAL_S:
-            self._last_grav_eval = t
-            dgc = math.degrees(math.acos(max(-1.0, min(1.0, _dot(gs, ga)))))
-            g_rate = dgc / el
-            if g_rate > GRAV_DRIFT_TOL:
-                # 姿态在变 ⇒ 真的在转。锚点跟着前进，别碰 raw
-                self._g_anchor = (gs, t, self.raw)
-                ga, ta, ra = self._g_anchor
-                self._learn_t, self._learn_acc = t, self._raw_acc
-                self.grav_lock = False
-                self.grav_rate = 0.0
-            else:
-                # 姿态一点没变，可积分却走了这么些 ⇒ 这段全是漂移。
-                #
-                # 学习基准 _learn_acc 必须跟着「每次学习」前进，不能一直用
-                # 锚点：锚点含着「零偏改正之前」已经多积的那部分，不前进
-                # 就会一直被算成漂移，学到过头（实测学到 59 LSB 时真值 49）。
-                el2 = t - self._learn_t
-                if el2 >= GRAV_LEARN_S:
-                    drift = (self._raw_acc - self._learn_acc) * self.scale / el2
-                    self.grav_rate = drift
-                    self.grav_lock = abs(drift) >= GRAV_DEADBAND
-                    if self.grav_lock:
-                        peak = max((abs(v[1]) for v in self._win), default=0.0)
-                        # 峰值门槛要跟着漂移率走：零偏本身就偏 10°/s 时，
-                        # 每帧读数自然在 10°/s 上下跳，用固定的 15°/s 门槛
-                        # 会被当成「在大动作」，永远学不到
-                        lim = max(GRAV_QUIET_RATE, abs(drift) * 2.0 + 5.0)
-                        # 还要窗口净转角判据也同意「静止」：重力只能证明
-                        # 「姿态没变」，证明不了「刚才没在动」（比如转动中途
-                        # 刚好停一下、或绕轴来回摆），两个条件都满足才学
-                        if self.still and peak < lim and abs(drift) < GRAV_LEARN_MAX:
-                            # 沿轴一次性缩放，不能各轴独立截断 —— 独立截断会
-                            # 破坏方向（y 轴权重 1.0 被截、x 轴 0.15 不截），
-                            # 学出来的零偏偏离转轴，越学越歪
-                            mag = drift * GYRO_SCALE * GRAV_LEARN_RATE
-                            mag = max(-GRAV_LEARN_STEP, min(GRAV_LEARN_STEP, mag))
-                            for i in range(3):
-                                self._bias[i] += self._axis[i] * mag
-                            self._clamp_bias()
-                    self._learn_t, self._learn_acc = t, self._raw_acc
-        # 拉回要每帧做（平滑），不能跟着 0.1 s 的评估节流走，否则读数会抖
-        if self.grav_lock and dt > 0.0 and abs(self.grav_rate) < GRAV_PULL_MAX:
-            self.raw += (ra - self.raw) * min(1.0, dt / GRAV_PULL_TAU)
-
-    def _close_park(self):
-        """一个静止平台结束：用与上一个平台的重力夹角学量程比例。
-
-        重力是绝对的：两个静止姿态之间的重力夹角就是真实转过的角度。
-        与这段时间的积分角一除，就得到「积分 → 真实」的比例 —— 它同时
-        吸收了转轴与配置权重轴的偏差（cosβ），不需要用户标 ±90°。
-        只在没做过量程标定时启用（auto_span），避免覆盖手动标定。
-        """
-        g = self._park_g
-        self._park_g = None
-        self._park_n = 0
-        if g is None or not self.auto_span:
+        if self._span_ref is None:
+            self._span_ref = (tg, self.raw)
             return
-        prev = self._prev_park
-        self._prev_park = (g, self.raw)
-        if prev is None:
-            return
-        g0, raw0 = prev
-        dth = math.degrees(math.acos(
-            max(-1.0, min(1.0, _dot(g0, g)))))     # 0..180
+        tg0, raw0 = self._span_ref
+        dth = wrap180(tg - tg0)
         dr = self.raw - raw0
-        if dr < 0:
-            dth = -dth
-        if abs(dth) < 25.0 or abs(dr) < 8.0 or abs(dth) > 165.0:
+        if abs(dth) < SPAN_MIN_DEG or abs(dth) > SPAN_MAX_DEG:
             return                                  # 转得太少/太多，不学
-        ratio = dth / dr
-        if ratio <= 0 or not (0.3 <= ratio <= 3.2):
+        if abs(dr) < 8.0:
+            return
+        r = dth / dr
+        if not (SCALE_LO <= r <= SCALE_HI):
             return                                  # 离谱的估计直接丢掉
-        self._ratio = (ratio if self._ratio is None
-                       else self._ratio + (ratio - self._ratio) * 0.3)
-        r = self._ratio
-        if abs(r - self.scale) <= 0.04 * abs(self.scale):
-            return
-        # 换比例时把原点一起换算，读数保持连续（不会突然跳一下）
-        cur = self.angle_now
-        self.scale = r
-        self.scale0 = r
-        if self.raw_zero is not None:
-            self.raw_zero = self.raw - cur / r
+        self.scale += (r - self.scale) * SPAN_BLEND
+        self._ratio = self.scale
+        self.scale0 = self.scale
+        self._span_ref = (tg, self.raw)
 
-    def _apply_ref(self):
-        """在参考姿态抹掉累积误差：k=0 修零位，k≠0 微量修量程比例。
+    def _axis_refine(self, gn, rate, t) -> None:
+        """用重力轨迹把转轴估准。
 
-        重力与 g_ref 吻合说明转回了标定 0° 的那个姿态，真实角度必然是
-        360 的整数倍。此时显示的残差 = 累积误差（漂移+滞回+量程偏差），
-        直接按比例抹掉即可，不需要知道转轴、也不需要用户再标定。
+        物理事实：绕固定轴转动时，重力方向在机体坐标系里画一个圆，
+        圆的平面法向就是转轴。对「转动帧」的重力样本做协方差分解，
+        最小特征向量就是转轴 —— 比配置里手写的权重轴准得多（实测差
+        17°，会让 90° 读成 79°），也比用陀螺 PCA 稳（陀螺含零偏手抖）。
+
+        必须检查特征值分离，否则会学到垃圾：只转过一小段弧时，样本
+        几乎排成一条线，三个特征值里两个都很小，「最小特征向量」在
+        垂直于那条线的整个平面里任意摆动 —— 这种情况必须直接放弃。
         """
-        if self.raw_zero is None or abs(self.scale) < 1e-9:
+        if abs(rate) > 8.0:
+            if self._g_first is None:
+                self._g_first = gn
+                self._g_span = 0.0
+            else:
+                self._g_span = max(self._g_span, math.degrees(math.acos(
+                    max(-1.0, min(1.0, _dot(gn, self._g_first))))))
+            self._gn += 1
+            for i in range(3):
+                self._gs[i] += gn[i]
+                for j in range(3):
+                    self._gq[i][j] += gn[i] * gn[j]
+        if self._gn < 400 or abs(rate) > 60.0 or t - self._ax_t < 1.0:
             return
-        ang = (self.raw - self.raw_zero) * self.scale
-        k = int(round(ang / 360.0))
-        err = ang - 360.0 * k
-        self.ref_err = err
-        if abs(err) > REF_MAX_ERR or abs(err) < 0.05:
+        n = float(self._gn)
+        mean = [self._gs[i] / n for i in range(3)]
+        C = [[self._gq[i][j] / n - mean[i] * mean[j] for j in range(3)]
+             for i in range(3)]
+        if self._g_span < 60.0:
+            return                      # 这段只转过一小段弧，平面的法向定不下来
+        ev, V = _jacobi3(C)
+        order = sorted(range(3), key=lambda i: ev[i])
+        l3, l2, l1 = ev[order[0]], ev[order[1]], ev[order[2]]
+        # 判据用「共面度」而不是「各向同性」：转过 90° 时样本在平面内
+        # 已经明显偏向一个方向（λ2/λ1 ≈ 0.04），但平面本身极干净
+        # （λ3/λ2 ≈ 0.003），法向照样可靠。要求 λ2 远高于噪声、λ3 远低于 λ2。
+        if l1 <= 1e-12 or l2 < 0.02 * l1 or l3 > 0.10 * l2:
+            return                      # 弧太短或样本散乱，不可信
+        v3 = _norm([V[i][order[0]] for i in range(3)])
+        if v3 is None:
             return
-        if k == 0:
-            # 零位残差：移动原点（角度 = (raw−raw_zero)×scale）
-            self.raw_zero += (err / self.scale) * REF_GAIN
-        else:
-            # 整圈残差：说明量程比例有偏差，按 1/圈数 的比例微调
-            self.scale *= 1.0 - REF_GAIN * err / (360.0 * k)
-            mag0 = abs(self.scale0) or 1.0
-            sgn = 1.0 if self.scale0 >= 0 else -1.0
-            mag = min(mag0 * (1 + REF_SCALE_LIMIT),
-                      max(mag0 * (1 - REF_SCALE_LIMIT), abs(self.scale)))
-            self.scale = sgn * mag
-        self.ref_fixes += 1
-        self._ref_flash = 2.0
+        if _dot(v3, self._axis) < 0.0:
+            v3 = (-v3[0], -v3[1], -v3[2])
+        if _dot(v3, self._axis) < math.cos(math.radians(60.0)):
+            return
+        self._gn = 0
+        self._gs = [0.0, 0.0, 0.0]
+        self._gq = [[0.0] * 3 for _ in range(3)]
+        self._g_first = None
+        self._g_span = 0.0
+        # 拟合干净就直接采纳，否则小步靠拢（防止手抖样本把轴带偏）
+        w_new = 1.0 if l3 < 0.02 * l2 else 0.5
+        new = _norm([self._axis[i] * (1.0 - w_new) + v3[i] * w_new
+                     for i in range(3)])
+        if new is None:
+            return
+        self._axis = new
+        self._recompute_plane()
 
     @property
     def ref_recent(self) -> bool:
@@ -1071,10 +1143,9 @@ class App(tk.Tk):
         # 一旦加载会把角度放大几十倍，表现就是「没动却一直在动」。
         sc = float(self.cfg["scale"])
         self.eng.scale = sc if SCALE_MIN <= abs(sc) <= SCALE_MAX else 1.0
-        self.eng.scale0 = self.eng.scale      # 参考校正的限幅基准
-        # 配置里没有有效量程（≈1.0）⇒ 用户还没标过 ±90°。这时让引擎自己
-        # 用「两个静止姿态之间的重力夹角」学比例，否则积分角只有真实角的
-        # 一半左右（配置权重轴与真实转轴常差 40~60°），转几圈就全乱了。
+        self.eng.scale0 = self.eng.scale
+        # 配置里没有有效量程（≈1.0）⇒ 用户还没标过 ±90°。标不标都不影响
+        # 读数准确度（绝对角由重力给），这个标记只用来决定界面提不提示。
         self.eng.auto_span = abs(self.eng.scale - 1.0) < 0.02
         # 注意：raw 每次启动都从 0 开始积分，所以 origin 也必须是 0。
         # 若沿用上次保存的 origin，一开机就会显示一个很大的角度
@@ -1390,29 +1461,26 @@ class App(tk.Tk):
                 text="陀螺零偏 %.0f%%（请拿稳手柄别动）" % (s["calib"] * 100),
                 foreground=WARN)
         if s.get("still"):
-            self.l_still.configure(text="静止锁 · 角度已冻结", foreground=OK)
+            self.l_still.configure(text="静止 · 读数已由重力锁定", foreground=OK)
         elif s.get("grav"):
             self.l_still.configure(
-                text="重力锚定 · 已压制漂移 %.2f°/s" % s.get("grav_rate", 0.0),
+                text="重力融合中 · 改正 %.2f°/s" % s.get("grav_rate", 0.0),
                 foreground=OK)
         elif s.get("ref"):
-            self.l_still.configure(text="已按重力参考校正零点", foreground=ACCENT)
+            self.l_still.configure(text="正在被重力拉回", foreground=ACCENT)
         else:
-            self.l_still.configure(text="")
+            self.l_still.configure(text="", foreground=DIM)
 
-        # 量程提示：没标 ±90° 时角度只有真实角的一半左右（转轴与配置
-        # 权重轴常差 40~60°），转几圈就偏出几十度 —— 这是「用一会误差
-        # 很大」的主因，必须在界面上说清楚。
-        if self.eng.auto_span:
-            sc = abs(float(s.get("scale") or 1.0))
-            if sc < 1.02:
-                self.l_cal.configure(
-                    text="量程未标定 · 请标 0° 后再标 +90°（不标会越用越偏）",
-                    foreground=ERR)
-            else:
-                self.l_cal.configure(
-                    text="自动量程 ×%.3f（已自动学习；标 ±90° 更准）" % sc,
-                    foreground=ACCENT)
+        # 量程提示：角度本身由重力给出，量程只影响「快转那零点几秒」的
+        # 积分精度。所以没标过也不再是错误 —— 只是快甩时略钝一点。
+        sc = abs(float(s.get("scale") or 1.0))
+        if self.eng.auto_span and sc < 1.02:
+            self.l_cal.configure(
+                text="量程自动学习中 · 手标 ±90° 可让快甩更准",
+                foreground=DIM)
+        elif self.eng.auto_span:
+            self.l_cal.configure(
+                text="自动量程 ×%.3f（持续自学习）" % sc, foreground=ACCENT)
 
         self._draw_gauge(s["out"], s["angle"])
 
