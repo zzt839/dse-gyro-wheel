@@ -296,9 +296,6 @@ DEFAULTS = {
     "wz": 0.2,            # 转轴权重（Z 辅助）
     "invert": False,
     "vjoy_id": 1,
-    # L2/R2 → vJoy 的 Z/Y 轴（刹车/油门）。默认开：没踩的时候两个轴都是
-    # 最小值，对游戏没有任何影响；不想用时在界面上关掉即可。
-    "pedals": True,
     "scale": 1.0,
     "origin": 0.0,
 }
@@ -351,28 +348,11 @@ MAX_SPAN_RAW = 270.0
 # 坏帧保护：真实方向盘打不到 2000°/s，超大的角速度采样多半是 USB
 # 传输毛刺。丢掉这一帧，防止一帧坏数据让角度瞬间跳一圈。
 RATE_MAX = 2000.0
-# 板机（L2/R2）→ vJoy 轴。DS5 的板机是 0..255 的模拟量，但松手时 ADC 会
-# 留 1~3 LSB 的残余，不清掉的话游戏里的油门会一直微微亮着，车停不住。
-PEDAL_DEAD = 3
-# 12 ms 低通：只滤 ADC 的 ±1 LSB 抖，手感上没有可察觉的延迟
-# （60 Hz 游戏一帧 16 ms，踩下去当帧就能看到）。
-PEDAL_TAU = 0.012
 # 量程比例的合理范围。角速度取三轴模长后，比例按定义就是 1.0，
 # 可学的只剩陀螺本身的刻度误差（规格 ±2%）。窗口开大只会放进坏
 # 样本：旧版允许 [0.3, 10]，实测「只转 25° 就标 +90°」被算成 3.60，
 # 之后读数彻底失控。这里只放 ±12%。
 SCALE_MIN, SCALE_MAX = 0.88, 1.12
-
-
-def _pedal_norm(v: int) -> float:
-    """板机原始值 0..255 → 0..1，并吃掉松手时的 ADC 残余。"""
-    try:
-        v = int(v)
-    except (TypeError, ValueError):
-        return 0.0
-    if v <= PEDAL_DEAD:
-        return 0.0
-    return min(1.0, (v - PEDAL_DEAD) / float(255 - PEDAL_DEAD))
 
 
 class Steering:
@@ -1021,7 +1001,6 @@ class Reader:
             "calib": 0.0, "calibrated": False, "still": False, "ref": False,
             "plane": True,
             "gyro": (0.0, 0.0, 0.0), "accel": (0.0, 0.0, 0.0),
-            "r2": 0.0, "l2": 0.0, "pedals": True, "pedal_ok": True,
             "scale": 1.0, "origin": 0.0, "vjoy_ok": False,
             "vjoy_msg": "—",
         }
@@ -1031,10 +1010,6 @@ class Reader:
         self._smooth = 0.0
         self._prev_now = None
         self._d_lp = 0.0               # 输出落后读数的低通（判断真慢转）
-        self._r2_lp = 0.0              # 板机低通后的值（0..1）
-        self._l2_lp = 0.0
-        self._ped_on = False           # 上一帧是否在写板机轴（用于关断归零）
-        self._ped_warned = False
         self._log = None
         self._log_n = 0
         self._run = False
@@ -1199,12 +1174,6 @@ class Reader:
                 if self._vjoy:
                     self._vjoy.set_steering(out)
 
-                # ---- L2/R2 → vJoy Y/Z（油门 / 刹车）----
-                # 板机是独立的模拟通道，和陀螺仪那条链路没有任何耦合：
-                # 不经过死区、不经过零速保持，踩多少给多少。
-                use_ped = bool(cfg.get("pedals", True))
-                self._write_pedals(st, dt, use_ped)
-
                 if st.battery:
                     battery = st.battery
                 span = now - last_hz
@@ -1230,10 +1199,6 @@ class Reader:
                           plane=self.eng.g_ref is None or self.eng._u is not None,
                           gyro=(st.gyro_x, st.gyro_y, st.gyro_z),
                           accel=(st.accel_x, st.accel_y, st.accel_z),
-                          r2=self._r2_lp, l2=self._l2_lp,
-                          pedals=use_ped,
-                          pedal_ok=(self._vjoy.pedal_ok
-                                    if self._vjoy else True),
                           scale=self.eng.scale, origin=self.eng.origin)
         except Exception as e:
             self._set(status="出错：%s: %s" % (type(e).__name__, e),
@@ -1273,7 +1238,7 @@ class Reader:
             # rate/still/grav/scale 是诊断关键：出问题时能直接看出「积分在
             # 走但姿态没动」「零偏学到哪了」，不必再靠猜
             f.write("t,gx,gy,gz,ax,ay,az,angle,rate,still,grav,"
-                    "scale,bias_proj,out,r2,l2\n")
+                    "scale,bias_proj,out\n")
             self._log = f
             self._log_n = 0
         except Exception:
@@ -1289,12 +1254,11 @@ class Reader:
                   + e._bias[2] * e._axis[2])
             # 末列 out 是送进 vJoy 的归一化值（已经过死区软膝与低通）。
             # 和 angle 分开记，才能事后区分「读数在抖」和「方向盘在抖」。
-            f.write("%.4f,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%d,%.4f,%.1f,%.5f,"
-                    "%.4f,%.4f\n" % (
+            f.write("%.4f,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%d,%.4f,%.1f,%.5f\n" % (
                 now, st.gyro_x, st.gyro_y, st.gyro_z,
                 st.accel_x, st.accel_y, st.accel_z, ang,
                 e.rate, 1 if e.still else 0, 1 if e.grav_lock else 0,
-                e.scale, bp, out, self._r2_lp, self._l2_lp))
+                e.scale, bp, out))
             self._log_n += 1
             if self._log_n >= 80000:      # 约 80 秒后重写文件
                 f.close()
@@ -1314,60 +1278,12 @@ class Reader:
         try:
             self._vjoy = vjoy_out.VJoyOutput(did)
             self._vjoy.center_all()
-            # 换了设备要重来一遍：关断复位与「缺轴」提示都按新设备重算
-            self._ped_on = False
-            self._ped_warned = False
-            msg = "就绪 · ID=%d" % did
-            if not self._vjoy.pedal_ok:
-                msg += " · 缺 Y/Z 轴"
-            self._set(vjoy_ok=True, vjoy_msg=msg)
+            self._set(vjoy_ok=True, vjoy_msg="就绪 · ID=%d" % did)
             return True
         except Exception as e:
             self._set(status="vJoy 打开失败：%s" % e, status_color=WARN,
                       vjoy_ok=False, vjoy_msg=str(e))
             return False
-
-    def _write_pedals(self, st, dt: float, use_ped: bool) -> None:
-        """L2/R2 → vJoy 的 Z/Y 轴（刹车 / 油门）。
-
-        与转向链路完全解耦：不走死区、不走零速保持，踩多少给多少。
-        只加 12 ms 低通，滤掉板机 ADC 的 ±1 LSB 噪声 —— 不滤的话游戏里
-        的油门会一直微微游走，车停不住。
-        """
-        # 低通始终跑：界面要能看到板机行程，vJoy 还没起来时也得看得见，
-        # 否则「踩了没反应」时分不清是手柄没读到还是 vJoy 没开。
-        kp = (1.0 - math.exp(-dt / PEDAL_TAU)) if dt > 0.0 else 1.0
-        self._r2_lp += (_pedal_norm(st.r2) - self._r2_lp) * kp
-        self._l2_lp += (_pedal_norm(st.l2) - self._l2_lp) * kp
-        # 松手时一阶低通是渐近的，永远差最后一点点（0.00002 那种）。差到
-        # 半个 LSB 以内就直接吸到 0 —— 游戏看到的是真最小值，而不是
-        # 「一直有一丝丝油门」。
-        if self._r2_lp < 0.002:
-            self._r2_lp = 0.0
-        if self._l2_lp < 0.002:
-            self._l2_lp = 0.0
-
-        vj = self._vjoy
-        if vj is None:
-            return
-        if not use_ped:
-            if self._ped_on:
-                # 刚关掉开关：必须把轴写回最小值，否则游戏里会卡在
-                # 「一直踩着」的状态，车自己往前跑。
-                vj.set_throttle(0.0)
-                vj.set_brake(0.0)
-                self._ped_on = False
-            return
-
-        vj.set_throttle(self._r2_lp)
-        vj.set_brake(self._l2_lp)
-        self._ped_on = True
-
-        if not vj.pedal_ok and not self._ped_warned:
-            self._ped_warned = True
-            self._set(status="vJoy 未启用 Y/Z 轴：请在 vJoyConf 勾选 Y、Z "
-                             "后点 Apply（板机映射需要）",
-                      status_color=WARN)
 
     def _drain(self) -> None:
         while True:
@@ -1401,8 +1317,8 @@ class App(tk.Tk):
         super().__init__()
         self.title("DSE 方向盘 · 陀螺仪映射")
         self.configure(bg=BG)
-        self.geometry("880x820")
-        self.minsize(820, 760)
+        self.geometry("880x700")
+        self.minsize(820, 660)
 
         self.cfg = load_cfg()
         self.eng = Steering()
@@ -1495,8 +1411,6 @@ class App(tk.Tk):
         self.v_hz = self._kv(f, "报告率")
         self.v_bat = self._kv(f, "电池")
         self.v_vj = self._kv(f, "vJoy")
-        # 板机实时值：踩下去这里必须动，否则说明没读到（或开关没开）
-        self.v_ped = self._kv(f, "板机")
 
     def _build_live(self, parent) -> None:
         f = self._card(parent, "实时", 0, 1, padx=(5, 0))
@@ -1609,25 +1523,6 @@ class App(tk.Tk):
                    command=lambda: self._apply_one("invert", None)
                    ).pack(side="left", padx=(4, 0))
 
-        # 板机开关：这是「开关按钮」，点一下立即生效，不需要确认
-        r, c = divmod(len(specs) + 1, 2)
-        box = ttk.Frame(grid, style="Card.TFrame")
-        box.grid(row=r, column=c, sticky="w", padx=(0, 24), pady=4)
-        ttk.Label(box, text="板机", style="Key.TLabel",
-                  width=11).pack(anchor="w")
-        line = ttk.Frame(box, style="Card.TFrame")
-        line.pack(anchor="w")
-        self.var["pedals"] = tk.BooleanVar(
-            value=bool(self.cfg.get("pedals", True)))
-        # clam 主题的勾选框选中/未选中长得几乎一样（都是个深色小方块），
-        # 光看格子分不出开关状态，所以把状态直接写进文字里。
-        self.chk_ped = ttk.Checkbutton(
-            line, text=self._ped_text(), variable=self.var["pedals"],
-            command=self._toggle_pedals)
-        self.chk_ped.pack(side="left")
-        ttk.Label(box, text="映射到 vJoy 的 Y / Z 轴，点击即生效",
-                  style="Dim.TLabel", font=FONT_SM).pack(anchor="w")
-
     # -- 动作 ---------------------------------------------------------
     def _start(self) -> None:
         self.reader.start()
@@ -1714,29 +1609,6 @@ class App(tk.Tk):
         save_cfg(self.cfg)
         self._status("已应用：%s = %s" % (key, fmt % raw if fmt else raw), OK)
 
-    def _ped_text(self) -> str:
-        on = bool(self.cfg.get("pedals", True))
-        return "R2 → 油门  L2 → 刹车   【%s】" % ("开" if on else "关")
-
-    def _toggle_pedals(self) -> None:
-        """板机映射开关。cfg 与采集线程共用同一个 dict，改完下一帧就生效，
-        既不用重连 vJoy，也不用重启程序。"""
-        on = bool(self.var["pedals"].get())
-        self.cfg["pedals"] = on
-        save_cfg(self.cfg)
-        try:
-            self.chk_ped.configure(text=self._ped_text())
-        except Exception:
-            pass
-        if on and not self.reader.get().get("pedal_ok", True):
-            self._status("已开启，但 vJoy 没启用 Y/Z 轴："
-                         "请在 vJoyConf 勾选 Y、Z 后 Apply", WARN)
-        else:
-            self._status("板机映射：" +
-                         ("开（R2 → Y 油门，L2 → Z 刹车）" if on
-                          else "关（Y / Z 轴已归零）"),
-                         OK if on else DIM)
-
     def _status(self, text: str, color: str = FG) -> None:
         self.status.set(text)
 
@@ -1762,17 +1634,6 @@ class App(tk.Tk):
         self.v_vj.configure(
             text=str(s.get("vjoy_msg") or "—")[:40],
             foreground=OK if s.get("vjoy_ok") else WARN)
-        # 板机：踩下去必须变，否则就是没读到（或开关关着）。
-        # 开关状态直接看 cfg —— 它与采集线程共用，点了立刻一致，
-        # 不用等下一帧 snap 更新。
-        r2 = float(s.get("r2") or 0.0)
-        l2 = float(s.get("l2") or 0.0)
-        if not self.cfg.get("pedals", True):
-            self.v_ped.configure(text="已关闭", foreground=DIM)
-        else:
-            self.v_ped.configure(
-                text="R2 %3.0f%%   L2 %3.0f%%" % (r2 * 100.0, l2 * 100.0),
-                foreground=ACCENT if max(r2, l2) > 0.02 else FG)
         # vJoy 未就绪时把完整原因显示到状态栏（行内会被截断）；
         # 恢复正常后要把残留的提示清掉，否则会一直停在「未就绪」。
         if not s.get("vjoy_ok"):
