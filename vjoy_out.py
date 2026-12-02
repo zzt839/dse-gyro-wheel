@@ -44,6 +44,9 @@ HID_USAGE_RX = 0x33
 HID_USAGE_RY = 0x34
 HID_USAGE_RZ = 0x35
 
+# 本程序用到的三个轴：X 转向，Y 油门(R2)，Z 刹车(L2)
+_AXES = {"x": HID_USAGE_X, "y": HID_USAGE_Y, "z": HID_USAGE_Z}
+
 # VjdStat
 VJD_STAT_OWN = 0        # 已被本进程占用
 VJD_STAT_FREE = 1       # 空闲可用
@@ -135,13 +138,23 @@ def _load_dll():
     return dll
 
 
-def _axis_range(dll, device_id: int) -> tuple[int, int]:
+def _axis_range(dll, device_id: int,
+                usage: int = HID_USAGE_X) -> tuple[int, int]:
+    """取某个轴（HID usage）的量程。vJoyConf 里每个轴可以各配各的范围，
+    所以不能只查 X 就套给 Y/Z。"""
     lo, hi = wt.ULONG(0), wt.ULONG(0)
-    ok_lo = dll.GetVJDAxisMin(device_id, HID_USAGE_X, ctypes.byref(lo))
-    ok_hi = dll.GetVJDAxisMax(device_id, HID_USAGE_X, ctypes.byref(hi))
+    ok_lo = dll.GetVJDAxisMin(device_id, usage, ctypes.byref(lo))
+    ok_hi = dll.GetVJDAxisMax(device_id, usage, ctypes.byref(hi))
     if ok_lo and ok_hi and hi.value > lo.value:
         return lo.value, hi.value
     return 0, 32767
+
+
+def _axis_enabled(dll, device_id: int, usage: int) -> bool:
+    """轴是否在 vJoyConf 里启用过。没启用的轴 SetAxis 会静默失败，
+    表现出来就是「踩了板机游戏里没反应」，所以先问一次。"""
+    hi = wt.ULONG(0)
+    return bool(dll.GetVJDAxisMax(device_id, usage, ctypes.byref(hi)))
 
 
 # ---------------------------------------------------------------- 只读探测
@@ -168,6 +181,11 @@ def probe(device_id: int = 1) -> tuple[bool, str]:
                            "或改用其它 ID）" % device_id)
         lo, hi = _axis_range(dll, device_id)
         note = "" if status == VJD_STAT_FREE else "，当前由本程序占用"
+        miss = [n.upper() for n in ("y", "z")
+                if not _axis_enabled(dll, device_id, _AXES[n])]
+        if miss:
+            note += ("；未启用 %s 轴（板机映射需要，请在 vJoyConf 勾选）"
+                     % "/".join(miss))
         return True, ("vJoy 就绪  v%d  ID=%d  轴量程 %d..%d%s"
                       % (ver, device_id, lo, hi, note))
     except Exception as e:
@@ -185,6 +203,13 @@ class VJoyOutput:
         self._x_min, self._x_max = 0, 32767
         self.version = 0
         self.dll_path = getattr(self._dll, "_dsh_path", "")
+        # 每轴单独的量程与启用状态（vJoyConf 里可以只开 X 不开 Y/Z）
+        self._rng: dict[str, tuple[int, int]] = {}
+        self.axis_enabled: dict[str, bool] = {}
+        self._set_fail = {"x": 0, "y": 0, "z": 0}
+        # 最后写成功的绝对值，供诊断脚本核对（这个版本的 vJoy 不导出
+        # GetAxis，读不回来，只能自己记着）
+        self.axis_value = {"x": 0, "y": 0, "z": 0}
 
         if not self._dll.vJoyEnabled():
             raise VJoyError(
@@ -210,13 +235,22 @@ class VJoyOutput:
             raise VJoyError("AcquireVJD(%d) 失败，设备无法占用。" % device_id)
         self._acquired = True
 
-        self._x_min, self._x_max = _axis_range(self._dll, device_id)
+        for name, usage in _AXES.items():
+            self._rng[name] = _axis_range(self._dll, device_id, usage)
+            self.axis_enabled[name] = _axis_enabled(self._dll, device_id, usage)
+        self._x_min, self._x_max = self._rng["x"]
         self._dll.ResetVJD(device_id)
 
     # -- 属性 -------------------------------------------------------------
     @property
     def center(self) -> int:
         return (self._x_min + self._x_max) // 2
+
+    @property
+    def pedal_ok(self) -> bool:
+        """Y/Z 两个轴是否都启用（板机映射能否真正生效）。"""
+        return bool(self.axis_enabled.get("y")) and bool(
+            self.axis_enabled.get("z"))
 
     def caps(self) -> VJoyCaps:
         return VJoyCaps(device_id=self.device_id, present=True,
@@ -229,6 +263,28 @@ class VJoyOutput:
             return
         v = max(self._x_min, min(self._x_max, int(value)))
         self._dll.SetAxis(v, self.device_id, usage)
+        for name, us in _AXES.items():
+            if us == usage:
+                self.axis_value[name] = v
+                break
+
+    def _write_norm(self, name: str, norm: float) -> None:
+        """归一化 0..1 写到指定轴，量程按该轴自己的 min/max 折算。"""
+        if not self._acquired:
+            return
+        usage = _AXES[name]
+        lo, hi = self._rng.get(name, (0, 32767))
+        norm = max(0.0, min(1.0, norm))
+        v = int(round(lo + norm * (hi - lo)))
+        if not self._dll.SetAxis(v, self.device_id, usage):
+            # 连续失败说明轴确实没启用：记下来，界面据此提示去 vJoyConf 勾选。
+            # 只数 3 次，避免每帧都进这个分支。
+            if self._set_fail[name] < 3:
+                self._set_fail[name] += 1
+                if self._set_fail[name] >= 3:
+                    self.axis_enabled[name] = False
+            return
+        self.axis_value[name] = v
 
     def set_steering(self, norm: float) -> None:
         """norm ∈ [-1, 1] -> 轴量程内的绝对值。"""
@@ -238,15 +294,12 @@ class VJoyOutput:
         self.set_axis(HID_USAGE_X, int(round(mid + norm * span)))
 
     def set_throttle(self, norm: float) -> None:
-        """norm ∈ [0, 1]，0 = 松开。"""
-        norm = max(0.0, min(1.0, norm))
-        self.set_axis(HID_USAGE_Y,
-                      int(round(self._x_min + norm * (self._x_max - self._x_min))))
+        """R2 → Y 轴。norm ∈ [0, 1]，0 = 松开。"""
+        self._write_norm("y", norm)
 
     def set_brake(self, norm: float) -> None:
-        norm = max(0.0, min(1.0, norm))
-        self.set_axis(HID_USAGE_Z,
-                      int(round(self._x_min + norm * (self._x_max - self._x_min))))
+        """L2 → Z 轴。norm ∈ [0, 1]，0 = 松开。"""
+        self._write_norm("z", norm)
 
     def center_all(self) -> None:
         if self._acquired:

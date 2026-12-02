@@ -10,8 +10,10 @@
 """
 import math
 import random
+from types import SimpleNamespace
 
-from app import Steering, GYRO_SCALE, _cross, _norm, _dot
+from app import (Steering, Reader, GYRO_SCALE, _cross, _norm, _dot,
+                 _pedal_norm)
 
 TRUE_AXIS = _norm((0.15, 1.0, -0.12))
 G0 = _norm((-0.20, 0.46, -0.86))
@@ -427,6 +429,64 @@ for tgt in (450, -450, 0):
     print("    目标 %+5d°  实测 %+8.2f°  误差 %6.2f°" % (tgt, e.angle(), err))
 check("Q 多圈不打转", bad < 2.0 and mx < 4.0,
       "回中最大偏 %.2f°，定位最大误差 %.2f°" % (bad, mx))
+
+print()
+print("=" * 72)
+print("场景 R：L2/R2 → vJoy Y/Z 轴（板机另一条链路，不能碰转向）")
+print("       松手必须真的回 0（ADC 有 1~3 LSB 残余），关开关必须归零。")
+print("=" * 72)
+
+
+class FakeVjoy:
+    """只记录被写进去的值，验的是 app 侧的映射与整形。"""
+
+    def __init__(self):
+        self.axis = {"y": 0.0, "z": 0.0}
+        self.pedal_ok = True
+
+    def set_throttle(self, v):
+        self.axis["y"] = v
+
+    def set_brake(self, v):
+        self.axis["z"] = v
+
+
+def drive(r, r2, l2, n=120, dt=0.001):
+    for _ in range(n):
+        r._write_pedals(SimpleNamespace(r2=r2, l2=l2), dt, True)
+
+
+r = Reader(Steering())
+r._vjoy = FakeVjoy()
+drive(r, 255, 255)
+check("R 全踩到 100%",
+      abs(r._vjoy.axis["y"] - 1.0) < 0.02 and abs(r._vjoy.axis["z"] - 1.0) < 0.02,
+      "Y=%.3f Z=%.3f" % (r._vjoy.axis["y"], r._vjoy.axis["z"]))
+
+drive(r, 128, 0)
+y_half = r._vjoy.axis["y"]
+check("R 半踩约 50%", abs(y_half - 0.496) < 0.03,
+      "原始 128 → %.3f，L2=%.3f" % (y_half, r._vjoy.axis["z"]))
+
+# 松手：原始值有 1~3 LSB 残余，必须压成 0，否则游戏里油门一直亮着
+for residual in (1, 2, 3):
+    drive(r, residual, residual)
+    if r._vjoy.axis["y"] != 0.0 or r._vjoy.axis["z"] != 0.0:
+        break
+check("R 松手残=0", r._vjoy.axis["y"] == 0.0 and r._vjoy.axis["z"] == 0.0,
+      "残余 1~3 LSB 全部归零（Y=%.4f Z=%.4f）"
+      % (r._vjoy.axis["y"], r._vjoy.axis["z"]))
+
+# 关开关：轴必须当场写回 0，否则会卡在「一直踩着」
+drive(r, 200, 200)
+r._write_pedals(SimpleNamespace(r2=200, l2=200), 0.001, False)
+check("R 关开关归零",
+      r._vjoy.axis["y"] == 0.0 and r._vjoy.axis["z"] == 0.0 and not r._ped_on,
+      "关断后 Y=%.4f Z=%.4f" % (r._vjoy.axis["y"], r._vjoy.axis["z"]))
+
+# 死区边界不能反向吃掉小行程：>=4 就必须有输出
+check("R 死区边界", _pedal_norm(3) == 0.0 and _pedal_norm(4) > 0.0,
+      "0..3 → 0，4 → %.4f" % _pedal_norm(4))
 
 print()
 print("=" * 72)
