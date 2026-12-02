@@ -23,3 +23,6 @@ live.csv
 
 # 分析用日志快照
 _snap*.csv
+
+# 本机代理对 github.com 不通时的备用推送脚本（走 REST API，不入库）
+_push_api.py
