@@ -1361,38 +1361,72 @@ class Reader:
 
 # ---------------------------------------------------------------- 界面
 class _Tick(tk.Frame):
-    """自绘开关：开 = 绿色对勾，关 = 空白。
+    """自绘开关：方框 + 绿色对勾。
 
     为什么不用 ttk.Checkbutton：clam 主题的勾选框在深色背景上几乎看不见，
-    选中是一小块更深的灰、未选中是一小块稍浅的灰，肉眼分不出来，之前只能
-    把【开】/【关】硬写进文字里。这里直接画对勾，状态一眼可见，而且对勾
-    和文字都可以点。
+    选中是一小块更深的灰、未选中是一小块稍浅的灰，肉眼分不出来。
+
+    为什么不用「有勾 / 没勾」的纯文字：那样关着的时候整行只剩一个字，
+    看不出这里是个能点的开关。所以画一个**始终可见的方框**（关 = 空框，
+    开 = 绿框 + 绿勾），一眼就知道是复选框；对勾和文字都能点。
     """
+
+    SIZE = 18
 
     def __init__(self, parent, text: str, var: tk.BooleanVar,
                  command=None) -> None:
         tk.Frame.__init__(self, parent, bg=PANEL)
         self.var = var
         self._command = command
-        self.tick = tk.Label(self, text="", width=2, bg=PANEL, fg=OK,
-                             font=("Microsoft YaHei UI", 12, "bold"))
-        self.tick.pack(side="left")
-        self.text = tk.Label(self, text=text, bg=PANEL, fg=FG, font=FONT)
-        self.text.pack(side="left")
-        for w in (self.tick, self.text):
-            w.configure(cursor="hand2")
+        self._hover = False
+        self.cv = tk.Canvas(self, width=self.SIZE, height=self.SIZE,
+                            bg=PANEL, bd=0, highlightthickness=0,
+                            cursor="hand2")
+        self.cv.pack(side="left")
+        self.text = tk.Label(self, text=text, bg=PANEL, fg=FG, font=FONT,
+                             cursor="hand2")
+        self.text.pack(side="left", padx=(6, 0))
+        for w in (self.cv, self.text):
             w.bind("<Button-1>", self._click)
+            w.bind("<Enter>", self._enter)
+            w.bind("<Leave>", self._leave)
+        # 外部直接改 var（例如加载配置）时也能同步显示
+        self.var.trace_add("write", lambda *_a: self.sync())
         self.sync()
 
     def _click(self, _evt=None) -> None:
         self.var.set(not bool(self.var.get()))
-        self.sync()
         if self._command:
             self._command()
 
+    def _enter(self, _evt=None) -> None:
+        self._hover = True
+        self.sync()
+
+    def _leave(self, _evt=None) -> None:
+        # 从方框移到文字会被判成 Leave，指针仍在本控件内就不取消高亮
+        x, y = self.winfo_pointerxy()
+        inside = (self.winfo_rootx() <= x <= self.winfo_rootx() + self.winfo_width()
+                  and self.winfo_rooty() <= y <= self.winfo_rooty() + self.winfo_height())
+        self._hover = inside
+        self.sync()
+
     def sync(self) -> None:
         on = bool(self.var.get())
-        self.tick.configure(text="✓" if on else "")
+        c = self.cv
+        c.delete("all")
+        if on:
+            edge = OK
+        elif self._hover:
+            edge = "#a5abc2"
+        else:
+            edge = "#7c8299"
+        c.create_rectangle(1, 1, self.SIZE - 1, self.SIZE - 1,
+                           outline=edge, width=2 if on else 1,
+                           fill="#31343f")
+        if on:
+            c.create_line(4, 9, 7, 13, 14, 5, fill=OK, width=2,
+                          capstyle="round", joinstyle="round")
         self.text.configure(fg=FG if on else DIM)
 
 
@@ -1559,7 +1593,7 @@ class App(tk.Tk):
         self.l_cal.pack(side="left", padx=(8, 0))
 
     def _build_params(self, parent) -> None:
-        f = self._card(parent, "参数（数值改完点确认，滑杆即时生效）", 2,
+        f = self._card(parent, "参数（数值改完点确认；开关、滑杆即时生效）", 2,
                        pady=(8, 0))
 
         grid = ttk.Frame(f, style="Card.TFrame")
@@ -1614,11 +1648,10 @@ class App(tk.Tk):
         line = ttk.Frame(box, style="Card.TFrame")
         line.pack(anchor="w")
         self.var["invert"] = tk.BooleanVar(value=self.cfg["invert"])
-        self.chk_invert = _Tick(line, "反向", self.var["invert"])
+        # 点击即生效：一个布尔开关没必要「勾一下再点确认」
+        self.chk_invert = _Tick(line, "反向", self.var["invert"],
+                                command=self._apply_invert)
         self.chk_invert.pack(side="left")
-        ttk.Button(line, text="确认", width=5,
-                   command=lambda: self._apply_one("invert", None)
-                   ).pack(side="left", padx=(4, 0))
 
         # 触摸板 → 鼠标：开关，点一下立即生效，不需要确认
         r, c = divmod(len(specs) + 1, 2)
@@ -1758,9 +1791,7 @@ class App(tk.Tk):
             raw = self.var[key].get()
         except Exception:
             return
-        if key == "invert":
-            self.cfg["invert"] = bool(raw)
-        elif key == "vjoy_id":
+        if key == "vjoy_id":
             self.cfg["vjoy_id"] = int(raw)
             self.reader.command("vjoy")
         elif key in ("wx", "wy", "wz"):
@@ -1780,6 +1811,13 @@ class App(tk.Tk):
             self.cfg[key] = float(raw)
         save_cfg(self.cfg)
         self._status("已应用：%s = %s" % (key, fmt % raw if fmt else raw), OK)
+
+    def _apply_invert(self) -> None:
+        """方向反向：勾上/取消当场生效，不需要再点确认。"""
+        self.cfg["invert"] = bool(self.var["invert"].get())
+        save_cfg(self.cfg)
+        self._status("方向：" + ("已反向" if self.cfg["invert"] else "正常"),
+                     OK if self.cfg["invert"] else DIM)
 
     def _status(self, text: str, color: str = FG) -> None:
         self.status.set(text)
