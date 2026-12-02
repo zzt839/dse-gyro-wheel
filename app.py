@@ -111,6 +111,10 @@ W_AVG_TAU = 0.40           # 学零偏前先把角速度做 0.4 s 平均（秒�
 STILL_NET_DEG = 2.0        # 1 秒净转角小于它 ⇒ 只是来回晃，不是真在转（度）
 BIAS_LIMIT = 120.0         # 单轴零偏物理上限（LSB，≈7.3°/s）
 
+# ---- 鼠标灵敏度（触摸板滑动 → 指针位移的倍率）----
+MOUSE_GAIN_MIN = 0.2
+MOUSE_GAIN_MAX = 5.0
+
 # ---- 自动量程（没标 ±90° 时的兜底）----
 # 两个静止姿态之间：重力角差 Δθ 是真实的，积分角差 Δraw 是测的，
 # 两者相除就是量程比例。注意必须用「有符号」的 θ（atan2），
@@ -1356,6 +1360,42 @@ class Reader:
 
 
 # ---------------------------------------------------------------- 界面
+class _Tick(tk.Frame):
+    """自绘开关：开 = 绿色对勾，关 = 空白。
+
+    为什么不用 ttk.Checkbutton：clam 主题的勾选框在深色背景上几乎看不见，
+    选中是一小块更深的灰、未选中是一小块稍浅的灰，肉眼分不出来，之前只能
+    把【开】/【关】硬写进文字里。这里直接画对勾，状态一眼可见，而且对勾
+    和文字都可以点。
+    """
+
+    def __init__(self, parent, text: str, var: tk.BooleanVar,
+                 command=None) -> None:
+        tk.Frame.__init__(self, parent, bg=PANEL)
+        self.var = var
+        self._command = command
+        self.tick = tk.Label(self, text="", width=2, bg=PANEL, fg=OK,
+                             font=("Microsoft YaHei UI", 12, "bold"))
+        self.tick.pack(side="left")
+        self.text = tk.Label(self, text=text, bg=PANEL, fg=FG, font=FONT)
+        self.text.pack(side="left")
+        for w in (self.tick, self.text):
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", self._click)
+        self.sync()
+
+    def _click(self, _evt=None) -> None:
+        self.var.set(not bool(self.var.get()))
+        self.sync()
+        if self._command:
+            self._command()
+
+    def sync(self) -> None:
+        on = bool(self.var.get())
+        self.tick.configure(text="✓" if on else "")
+        self.text.configure(fg=FG if on else DIM)
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1409,6 +1449,13 @@ class App(tk.Tk):
         s.configure("Go.TButton", font=FONT_B)
         s.configure("TCheckbutton", background=PANEL, foreground=FG, font=FONT)
         s.configure("TSpinbox", font=FONT_MONO)
+        s.configure("TScale", background=PANEL)
+        # clam 的默认把手又细又暗，深色底上几乎看不到；
+        # 加长把手并给槽/边一点对比度。
+        s.configure("Horizontal.TScale", background=PANEL,
+                    troughcolor="#33363f", bordercolor="#4a4e5c",
+                    lightcolor="#4a4e5c", darkcolor="#4a4e5c",
+                    sliderlength=22, gripcount=0)
         s.configure("TCombobox", font=FONT_MONO)
 
     # -- 布局 ---------------------------------------------------------
@@ -1512,10 +1559,14 @@ class App(tk.Tk):
         self.l_cal.pack(side="left", padx=(8, 0))
 
     def _build_params(self, parent) -> None:
-        f = self._card(parent, "参数（改完点右侧确认）", 2, pady=(8, 0))
+        f = self._card(parent, "参数（数值改完点确认，滑杆即时生效）", 2,
+                       pady=(8, 0))
 
         grid = ttk.Frame(f, style="Card.TFrame")
         grid.pack(fill="x")
+        # 两列等宽：否则列宽只按内容撑开，灵敏度滑杆会被挤成一小截
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
 
         self.var = {}
         specs = [
@@ -1528,8 +1579,6 @@ class App(tk.Tk):
             ("X 轴权重", "wx", 0.0, 2.0, 0.05, "%.2f", "辅助"),
             ("Y 轴权重", "wy", 0.0, 2.0, 0.05, "%.2f", "主轴"),
             ("Z 轴权重", "wz", 0.0, 2.0, 0.05, "%.2f", "辅助"),
-            ("鼠标倍率", "mouse_gain", 0.3, 5.0, 0.1, "%.1f",
-             "触摸板滑过整块 = 指针走几屏"),
             ("vJoy ID", "vjoy_id", 1, 16, 1, "%d", "虚拟设备号"),
         ]
 
@@ -1565,8 +1614,8 @@ class App(tk.Tk):
         line = ttk.Frame(box, style="Card.TFrame")
         line.pack(anchor="w")
         self.var["invert"] = tk.BooleanVar(value=self.cfg["invert"])
-        ttk.Checkbutton(line, text="反向", variable=self.var["invert"]
-                        ).pack(side="left")
+        self.chk_invert = _Tick(line, "反向", self.var["invert"])
+        self.chk_invert.pack(side="left")
         ttk.Button(line, text="确认", width=5,
                    command=lambda: self._apply_one("invert", None)
                    ).pack(side="left", padx=(4, 0))
@@ -1581,14 +1630,70 @@ class App(tk.Tk):
         line.pack(anchor="w")
         self.var["mouse"] = tk.BooleanVar(
             value=bool(self.cfg.get("mouse", True)))
-        # 和「板机」那次一样：clam 主题勾选框选中/未选中几乎一样，
-        # 把状态直接写进文字。
-        self.chk_mouse = ttk.Checkbutton(
-            line, text=self._mouse_text(), variable=self.var["mouse"],
-            command=self._toggle_mouse)
+        self.chk_mouse = _Tick(line, "触摸板 → 鼠标", self.var["mouse"],
+                               command=self._toggle_mouse)
         self.chk_mouse.pack(side="left")
         ttk.Label(box, text="滑动移指针，按下触摸板 = 鼠标左键",
                   style="Dim.TLabel", font=FONT_SM).pack(anchor="w")
+
+        # 鼠标灵敏度：滑杆，拖着就生效（不用点确认），因为调手感时
+        # 必须是「一边滑一边试」，点确认会打断手感判断。
+        # 放在同一行的右侧空格里，不额外占高度（窗口 820 已经到底了）。
+        gain = ttk.Frame(grid, style="Card.TFrame")
+        gain.grid(row=r, column=1 - c, sticky="ew", padx=(0, 24), pady=4)
+        head = ttk.Frame(gain, style="Card.TFrame")
+        head.pack(fill="x")
+        ttk.Label(head, text="鼠标灵敏度", style="Key.TLabel").pack(side="left")
+        self.l_gain = ttk.Label(head, text="%.2f×" % self.cfg["mouse_gain"],
+                                style="Val.TLabel")
+        self.l_gain.pack(side="right", padx=(0, 4))
+
+        row2 = ttk.Frame(gain, style="Card.TFrame")
+        row2.pack(fill="x")
+        ttk.Scale(row2, from_=MOUSE_GAIN_MIN, to=MOUSE_GAIN_MAX,
+                  variable=self.var.setdefault(
+                      "mouse_gain", tk.DoubleVar(value=self.cfg["mouse_gain"]))
+                  ).pack(side="left", fill="x", expand=True)
+        ttk.Button(row2, text="1.0", width=4,
+                   command=lambda: self._set_gain(1.0)
+                   ).pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="2.0", width=4,
+                   command=lambda: self._set_gain(2.0)
+                   ).pack(side="left", padx=(4, 0))
+        self.l_gain_hint = ttk.Label(
+            gain, text=self._gain_hint(self.cfg["mouse_gain"]),
+            style="Dim.TLabel", font=FONT_SM)
+        self.l_gain_hint.pack(anchor="w")
+        # 拖动滑杆会不断写文件，攒 0.4 s 再落盘；cfg 是共享的，
+        # 采集线程下一帧就已经按新倍率走了。
+        self._gain_job = None
+        self.var["mouse_gain"].trace_add("write", self._gain_moved)
+
+    def _gain_hint(self, g: float) -> str:
+        return "滑过整块触摸板 ≈ 指针走 %.1f 屏；越大越灵敏" % g
+
+    def _gain_moved(self, *_a) -> None:
+        try:
+            g = float(self.var["mouse_gain"].get())
+        except Exception:
+            return
+        g = max(MOUSE_GAIN_MIN, min(MOUSE_GAIN_MAX, round(g, 2)))
+        self.cfg["mouse_gain"] = g
+        self.l_gain.configure(text="%.2f×" % g)
+        self.l_gain_hint.configure(text=self._gain_hint(g))
+        if self._gain_job:
+            try:
+                self.after_cancel(self._gain_job)
+            except Exception:
+                pass
+        self._gain_job = self.after(400, self._save_gain)
+
+    def _set_gain(self, g: float) -> None:
+        self.var["mouse_gain"].set(g)
+
+    def _save_gain(self) -> None:
+        self._gain_job = None
+        save_cfg(self.cfg)
 
     # -- 动作 ---------------------------------------------------------
     def _start(self) -> None:
@@ -1679,16 +1784,12 @@ class App(tk.Tk):
     def _status(self, text: str, color: str = FG) -> None:
         self.status.set(text)
 
-    def _mouse_text(self) -> str:
-        on = bool(self.cfg.get("mouse", True))
-        return "触摸板 → 鼠标   【%s】" % ("开" if on else "关")
-
     def _toggle_mouse(self) -> None:
         on = bool(self.var["mouse"].get())
         self.cfg["mouse"] = on
         save_cfg(self.cfg)
         try:
-            self.chk_mouse.configure(text=self._mouse_text())
+            self.chk_mouse.sync()
         except Exception:
             pass
         if not on:

@@ -471,6 +471,16 @@ total = sum(dx for dx, _ in moves(u32.calls))
 check("S 相对位移", 230 <= total <= 292,
       "手指滑 200 单位 → 指针 %d px（倍率 1.5，理论 300）" % total)
 
+# 灵敏度：同样的手指轨迹，倍率 3.0 应该是 1.5 的两倍左右
+u32c = FakeUser32()
+mo2 = mouse_out.MouseOut(user32=u32c)
+for i in range(101):
+    mo2.feed(tf(200 + i * 2, 500), 0.001, 3.0)
+total2 = sum(dx for dx, _ in moves(u32c.calls))
+ratio = total2 / max(1, total)
+check("S 灵敏度倍率线性", 1.85 <= ratio <= 2.15,
+      "倍率 1.5 → %d px，倍率 3.0 → %d px（×%.2f）" % (total, total2, ratio))
+
 # 抬手 → 在板上另一头重新落指：不能把这段距离算成位移
 u32.calls.clear()
 mo.feed(tf(0, 0, active=False), 0.001, 1.5)
