@@ -357,7 +357,12 @@ class DualSense:
         st.rs_y = data[off + 4]
         st.l2 = data[off + 5]
         st.r2 = data[off + 6]
-        st.buttons = struct.unpack_from("<I", data, off + 8)[0] & 0xFFFF
+        # 按键是 3 个字节（bit0..23），不能只取低 16 位：
+        # 十字键/面板/肩键在 bit0..15，而 PS、触摸板下压、静音在
+        # bit16..18 那一字节里。之前 &0xFFFF 把整字节截掉，
+        # 结果「按触摸板」永远是 False。
+        st.buttons = (data[off + 8] | (data[off + 9] << 8)
+                      | (data[off + 10] << 16))
 
         # 触摸板：payload 33 起两个触点，每个 4 字节
         #   [0] bit7 = 1 表示这一路没有手指，bit0-6 = tracking id

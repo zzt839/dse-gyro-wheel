@@ -13,6 +13,7 @@ import math
 import random
 from types import SimpleNamespace
 
+import dse_hid
 import mouse_out
 from app import Steering, Reader, GYRO_SCALE, _cross, _norm, _dot
 
@@ -505,6 +506,53 @@ check("S 关开关松键", was_down and not r._mouse.down
       and r._mouse._last is None,
       "关掉前按下=%s → 关掉后 down=%s、位置缓存已清"
       % (was_down, r._mouse.down))
+
+print()
+print("=" * 72)
+print("场景 T：按键位图解析（触摸板下压在第 17 位）")
+print("       DualSense 的按键是 3 个字节：十字/面板/肩键在 bit0..15，")
+print("       PS、触摸板下压、静音在 bit16..18。若解析时把结果截到低 16 位，")
+print("       这三颗键永远是 False —— 表现为「按触摸板没反应」。")
+print("=" * 72)
+
+
+def rep(btn0=0x08, btn1=0, btn2=0, rid=0x01):
+    d = bytearray(64)
+    d[0] = rid
+    off = 1 if rid == 0x31 else 0
+    d[off + 8] = btn0
+    d[off + 9] = btn1
+    d[off + 10] = btn2
+    return bytes(d)
+
+
+st = dse_hid.DualSense.parse(rep(btn2=0x02))
+check("T 触摸板下压", st.touchpad_click and st.buttons == 0x020008,
+      "buttons=0x%06X click=%s" % (st.buttons, st.touchpad_click))
+
+st = dse_hid.DualSense.parse(rep(btn2=0x00))
+check("T 松手不算按", not st.touchpad_click,
+      "buttons=0x%06X" % st.buttons)
+
+st = dse_hid.DualSense.parse(rep(btn2=0x01))
+check("T PS 键不误判", st.buttons == 0x010008 and not st.touchpad_click,
+      "buttons=0x%06X click=%s" % (st.buttons, st.touchpad_click))
+
+st = dse_hid.DualSense.parse(rep(btn2=0x04))
+check("T 静音键不误判", not st.touchpad_click, "buttons=0x%06X" % st.buttons)
+
+# 低 16 位的老功能不能被新解析带坏
+st = dse_hid.DualSense.parse(rep(btn0=0x18, btn1=0x09))   # 方 + L1 + R3
+check("T 低位按键不受影响", st.buttons == 0x0918,
+      "buttons=0x%06X（期望 0x0918）" % st.buttons)
+
+# 蓝牙 0x31：payload 前多一个 0x01，偏移要跟着走
+bt = bytearray(rep(btn2=0x02, rid=0x31))
+bt[1] = 0x01
+bt.extend(b"\x00" * 13)
+st = dse_hid.DualSense.parse(bytes(bt))
+check("T 蓝牙偏移", st.touchpad_click and st.buttons == 0x020008,
+      "buttons=0x%06X click=%s" % (st.buttons, st.touchpad_click))
 
 print()
 print("=" * 72)
