@@ -85,10 +85,18 @@ GRAV_STILL_TAU = 0.20      # 重力方向的慢速平均（判静止用，要稳
 # （实测静止时读数 −5.4°/s，永远判不成静止，零偏也就永远学不回来，
 # 而漂移又因为「不是静止」永远不冻结 —— 死锁）。重力不受零偏影响。
 STILL_WIN_S = 0.30         # 观察窗口（秒）
-STILL_G_TOL = 0.50         # 窗口内重力方向变化小于它 ⇒ 停住（度）
-ZUPT_G_TOL = 0.25          # 更严：只有这么稳才敢去动零偏（实测静止 65% 满足）
+STILL_G_TOL = 1.20         # 窗口内重力方向变化小于它 ⇒ 停住（度）
+                           # 窗口里放的是原始方向（不低通），才能看穿慢转：
+                           # 实测静止 p99=1.16°，8°/s 慢转 p50 就有 2.31°
+ZUPT_G_TOL = 1.00          # 更严：只有这么稳才敢去动零偏
+                           # 必须 > 静止噪声上限（1.16 的 p99 取整到 1.0），
+                           # 设 0.50 时一次都不会触发，零偏被污染后永远修不回来
+STILL_HOLD_S = 0.30        # 还要连续稳住这么久，才允许学习零偏（秒）
 STILL_RATE_MAX = 30.0      # 再叠一个粗门槛，排除快速挥动（°/s）
-BIAS_TAU = 0.60            # 静止时零偏收敛的时间常数（秒）
+BIAS_TAU = 1.20            # 静止时零偏收敛的时间常数（秒）
+                           # 放慢是为了让偶发误判最多推偏几个 LSB
+W_AVG_TAU = 0.40           # 学零偏前先把角速度做 0.4 s 平均（秒）
+STILL_NET_DEG = 2.0        # 1 秒净转角小于它 ⇒ 只是来回晃，不是真在转（度）
 BIAS_LIMIT = 120.0         # 单轴零偏物理上限（LSB，≈7.3°/s）
 
 # ---- 自动量程（没标 ±90° 时的兜底）----
@@ -254,7 +262,7 @@ def _cfg_file() -> str:
 
 
 DEFAULTS = {
-    "cfg_ver": 3,         # 配置版本：老配置里存着旧默认值，需要迁移
+    "cfg_ver": 4,         # 配置版本：老配置里存着旧默认值，需要迁移
     "limit": 450.0,       # 上限角度（单边）
     "sensitivity": 1.0,
     # 死区默认 0：读数现在由重力直接锚定，静止噪声只有 0.05°，
@@ -280,13 +288,17 @@ def load_cfg() -> dict:
             if k in got:
                 cfg[k] = type(DEFAULTS[k])(got[k])
         # 迁移：旧配置里那个 1.5° 是「旧默认值」而不是用户选的，
-        # 它在中位附近制造段落感，直接清掉；顺手把旧版本学歪的量程也
-        # 归位（0.882 那种值会让每次转动少积 12%）。
+        # 它在中位附近制造段落感，直接清掉。
         if int(got.get("cfg_ver", 1)) < 3:
             if abs(cfg["deadzone"] - 1.5) < 1e-6:
                 cfg["deadzone"] = 0.0
+        # 量程一律校验范围。旧版 _solve 在「手没转到位」时会算出
+        # 90/Δraw，实测把 -0.0459 写进了配置 —— 负号（反向）+ 只有
+        # 4.6% 的增益，等于陀螺积分彻底失效，全靠融合去拽，读数当然
+        # 「怎么标都不对」。凡是超出 0.92~1.08 的值一律归位。
+        if not (0.92 <= abs(cfg["scale"]) <= 1.08):
             cfg["scale"] = 1.0
-        cfg["cfg_ver"] = 3
+        cfg["cfg_ver"] = 4
     except Exception:
         pass
     return cfg
@@ -301,9 +313,10 @@ def save_cfg(cfg: dict) -> None:
 
 
 # ---------------------------------------------------------------- 角度解算
-# 标定点最少需要转过的积分角（度）。低于它说明「没真的转到 ±90°」
-# 或转轴权重与真实轴差太远（>75°），量程比例不可信。
-MIN_SPAN_RAW = 20.0
+# 标定点最少需要转过的积分角（度）。低于它说明「没真的转过去」。
+# 门槛不能太低：手只挪了 20° 就点「标 +90°」，算出来的比例误差是
+# 四倍级别的，一旦采纳，之后每帧积分都被放大，读数会疯狂乱跳。
+MIN_SPAN_RAW = 40.0
 # 标定 ±90° 时积分角的合理上限。超过它多半是手滑多转了整圈：
 # 量程比例会照算，但齿轮比就错了（转一整圈不再对应 360° 显示）。
 # 程序不拒绝标定，但会在状态栏提醒。
@@ -311,11 +324,11 @@ MAX_SPAN_RAW = 270.0
 # 坏帧保护：真实方向盘打不到 2000°/s，超大的角速度采样多半是 USB
 # 传输毛刺。丢掉这一帧，防止一帧坏数据让角度瞬间跳一圈。
 RATE_MAX = 2000.0
-# 量程比例的合理范围。理论上比例 = 1/cosβ ∈ [1, ~5]（β 为权重轴与真实
-# 轴夹角）；标 ±90° 时若多转了整圈，|Δraw| 最大 270 → 比例最小 90/270
-# ≈ 0.33。取 [0.3, 10] —— 尤其要拦下旧版本（陀螺标度错误时代）写进
-# 配置的 ~64 / −68 这种脏值，否则角度会被放大几十倍。
-SCALE_MIN, SCALE_MAX = 0.3, 10.0
+# 量程比例的合理范围。角速度取三轴模长后，比例按定义就是 1.0，
+# 可学的只剩陀螺本身的刻度误差（规格 ±2%）。窗口开大只会放进坏
+# 样本：旧版允许 [0.3, 10]，实测「只转 25° 就标 +90°」被算成 3.60，
+# 之后读数彻底失控。这里只放 ±12%。
+SCALE_MIN, SCALE_MAX = 0.88, 1.12
 
 
 class Steering:
@@ -358,6 +371,9 @@ class Steering:
         self.ref_fixes = 0             # 累计「回正」次数
         self._ref_flash = 0.0          # 刚回正过的高亮计时（秒）
         self._last_still = False       # 上一帧的静止状态（用于上升沿）
+        self._still_t0 = None          # 本轮「持续静止」的起点（秒）
+        self._raw_hist = []            # (t, raw) 采样，用于判 1 秒净转角
+        self._w_avg = None             # 静止时角速度的慢平均（学零偏用）
 
         # 自动量程：没做过 ±90° 标定时，用两个静止点之间的重力角差
         # 反推「积分角 → 真实角」的比例。
@@ -388,6 +404,8 @@ class Steering:
         self.raw_minus = None
         self.spans_ok = 0             # 已接受并生效的量程点数
         self.span_overshoot = False   # 标定 ±90° 时疑似多转了整圈
+        self.span_short = False       # 转得太少（< MIN_SPAN_RAW），不算数
+        self.span_unreliable = False  # 重力测不出实际转角，拒绝猜
 
         # 标定期间的运动统计：用来从重力测出「实际转了多少度」。
         # 用户很难凭手感转过正 90°（实测有人转成了 100°），按名义 90°
@@ -509,6 +527,9 @@ class Steering:
         self.grav_lock = False
         self.still = False
         self._last_still = False
+        self._still_t0 = None
+        self._raw_hist = []
+        self._w_avg = None
         self.grav_rate = 0.0
         self.theta_grav = None
         self._tg_prev = None
@@ -537,17 +558,21 @@ class Steering:
         self._solve()
 
     def _solve(self):
-        """量程比例 = 名义角 / Δraw，保留符号。
+        """量程比例 = 实际转角 / Δraw，保留符号。
 
-        用名义 90°（而不是旧版的重力角）：绕固定轴的积分与物理转角
-        严格线性，比例把转轴偏差的 cosβ 一次性除掉，标定点处显示值
-        必然精确等于 90°（或 −90°）。
-        标 ±90° 时若手滑多转了整圈（|Δraw| > MAX_SPAN_RAW），算出的
-        比例超出合理范围 —— 拒绝该点（不更新量程）并置 span_overshoot
-        提醒用户，避免静默产生错误齿轮比。
+        硬规则：**实际转角必须由重力测出来**，绝不拿用户嘴里的「90°」
+        去除以 Δraw。手转多少没人知道 —— 实测只转 40° 就点「标 +90°」，
+        旧逻辑会算出 scale=2.25（只转 25° 是 3.60），看着还挺「成功」，
+        之后每帧积分放大 2~3 倍，重力融合拼命往回拽，读数乱跳、
+        速度忽快忽慢。这就是「标定完更不准」的直接来源。
+
+        测不出来（转轴估计不可信、标定姿态让投影退化）就不标，
+        置 span_unreliable 让界面讲清楚，而不是偷偷用名义值凑一个。
         """
         self.spans_ok = 0
         self.span_overshoot = False
+        self.span_unreliable = False
+        self.span_short = False
         if self.raw_zero is None:
             return
         axis = self._motion_axis()
@@ -557,33 +582,33 @@ class Steering:
             if mark is None:
                 continue
             d = mark - self.raw_zero
-            if abs(d) < MIN_SPAN_RAW:
-                continue
             if abs(d) > MAX_SPAN_RAW:
                 self.span_overshoot = True
-            # 优先用重力测出的「实际转了多少度」：用户手转 90° 很难准，
-            # 按名义值算会留下成比例的系统误差，转几圈后就是几十度。
-            theta = None
+                continue
+            if abs(d) < MIN_SPAN_RAW:
+                self.span_short = True
+                continue
+            t = None
             if axis is not None and gm is not None and self.g_ref is not None:
                 t = _angle_about(self.g_ref, gm, axis)
-                if t is not None:
-                    if t * d < 0:
-                        t = -t                  # 与积分方向对齐
-                    # 与名义值只差 2° 以内就用名义值：重力读数有 ~0.03°
-                    # 噪声，不必为一个本就接近 90° 的标定引入偏差
-                    if 45.0 <= abs(t) <= 135.0 \
-                            and abs(abs(t) - abs(nominal)) > 2.0:
-                        theta = t
-            if theta is None:
-                theta = nominal                 # 重力不可信时退回名义值
+            if t is None:
+                self.span_unreliable = True     # 重力测不出，不猜
+                continue
+            if t * d < 0:
+                t = -t                              # 与积分方向对齐
+            if abs(t) < MIN_SPAN_RAW:
+                self.span_short = True
+                continue
             if nominal > 0:
-                self.theta_plus = theta
+                self.theta_plus = t
             else:
-                self.theta_minus = theta
-            r = theta / d
+                self.theta_minus = t
+            r = t / d
             if SCALE_MIN <= abs(r) <= SCALE_MAX:
                 ratios.append(r)
                 self.spans_ok += 1
+            else:
+                self.span_unreliable = True
         if ratios:
             self.scale = sum(ratios) / len(ratios)
             self.scale0 = self.scale
@@ -629,8 +654,11 @@ class Steering:
             self.raw += rate * dt                  # 未缩放，只给 ±90° 标定用
             self.theta += rate * self.scale * dt   # 积分角：重力会持续拉正
 
-        # 累计运动（Σw·wᵀ 与 Σw），供 ±90° 标定反推实际转角
-        if abs(rate) > 12.0:
+        # 累计运动（Σw·wᵀ 与 Σw），供 ±90° 标定反推实际转角。
+        # 门槛 5°/s：零偏残差只有 0.03°/s 量级，占比 <1%，不影响主轴；
+        # 设 12°/s 时「慢慢转」那一类标定会全部失败（实测 12°/s 刚卡线），
+        # 用户只会看到「标定不出来」，而不是「转得太快」。
+        if abs(rate) > 5.0:
             for i in range(3):
                 self._wsum[i] += w[i]
                 for j in range(3):
@@ -669,20 +697,46 @@ class Steering:
         # 静止 = 重力方向在 0.3 s 内几乎没动。
         # 注意不能拿角速度判：零偏一旦偏了，静止时角速度读数就是错的，
         # 会永远判不出静止，零偏也永远修不回来（这正是上一版死锁的原因）。
-        gs = self._g_still
-        self._g_win.append((t, gs))
+        # 窗口里存**原始方向**，不能存 _g_still：那是 0.2 s 低通，慢转
+        # 25°/s 时它把 0.3 s 内 7.5° 的变化压成 0.2°，判据在起步的
+        # 100 ms 内会误报「静止」，ZUPT 随即把这段转动学进零偏 ——
+        # 实测 biasY 一次吃掉 36 LSB（1.9°/s），之后每次慢转少积 8%，
+        # 标 ±90° 时 Δraw 只有 80° 而不是 90°。
+        self._g_win.append((t, gn))
         while len(self._g_win) > 2 and t - self._g_win[0][0] > STILL_WIN_S:
             self._g_win.pop(0)
         dev = 0.0
         for _, g in self._g_win:
             dev = max(dev, math.degrees(math.acos(
-                max(-1.0, min(1.0, _dot(g, gs))))))
-        self.still = (len(self._g_win) >= 10 and dev < STILL_G_TOL
-                      and abs(rate) < STILL_RATE_MAX)
-        if abs(rate) > 25.0:
-            self.still = False
-        # 零偏只在「稳到几乎没抖动」时才动，否则会把 3°/s 的慢转学进去
-        quiet = len(self._g_win) >= 10 and dev < ZUPT_G_TOL
+                max(-1.0, min(1.0, _dot(g, gn))))))
+
+        # 第二条判据：1 秒内的**净转角**。
+        # 「慢慢转」和「手扶着来回晃」在方向变化量上长得一样（都是几度），
+        # 区别只在于有没有净位移：慢转 8°/s 一秒净走 8°，晃动来回抵消
+        # 只剩零偏那点残余。只靠 dev 时，扶着方向盘的手抖（实测峰峰
+        # 4.5°、1.4 Hz）会被判成「一直在动」，零偏永远学不到，积分
+        # 持续漂 0.37°/s，读数被融合拽着走，晃动量反而被放大。
+        if not self._raw_hist or t - self._raw_hist[-1][0] >= 0.05:
+            self._raw_hist.append((t, self.raw))
+        while len(self._raw_hist) > 2 and t - self._raw_hist[0][0] > 1.0:
+            self._raw_hist.pop(0)
+        net = 0.0
+        if len(self._raw_hist) >= 15:
+            net = abs(self.raw - self._raw_hist[0][1])
+
+        self.still = (len(self._g_win) >= 10
+                      and (dev < STILL_G_TOL or net < STILL_NET_DEG))
+        # 静止还要**站住一段时间**才算数：判据本身有 0.3 s 的窗口滞后，
+        # 刚从静止起步的那一刻窗口里还全是旧样本，会短暂误报。零偏一旦
+        # 被这样污染就退不回来（静止时学的是 0，不会自己回正）。
+        if self.still:
+            if self._still_t0 is None:
+                self._still_t0 = t
+        else:
+            self._still_t0 = None
+        held = 0.0 if self._still_t0 is None else t - self._still_t0
+        # 零偏只在「稳到几乎没抖动、且已经稳住一会儿」时才动
+        quiet = (held >= STILL_HOLD_S and dev < ZUPT_G_TOL)
 
         # 绝对角：重力投影。不经过零偏、不经过量程，所以永不累积误差。
         tg = self._grav_angle(self._g_slow)
@@ -753,10 +807,19 @@ class Steering:
 
         # 静止时：零速修正把残差学进零偏；顺便学量程、精修转轴
         if self.still and dt > 0.0:
+            # 角速度取 0.4 s 的指数平均：扶着方向盘时手一抖单帧能到
+            # 40°/s，逐帧学进去零偏会被顶飞，之后读数匀速爬走。来回
+            # 晃动在平均里自己抵消，剩下的才是真零偏。
+            if self._w_avg is None:
+                self._w_avg = list(w)
+            else:
+                ka = min(1.0, dt / W_AVG_TAU)
+                for i in range(3):
+                    self._w_avg[i] += (w[i] - self._w_avg[i]) * ka
             if quiet:
                 kb = min(1.0, dt / BIAS_TAU)
                 for i in range(3):
-                    self._bias[i] += w[i] * kb
+                    self._bias[i] += self._w_avg[i] * kb
                 self._clamp_bias()
             if abs(na - 1.0) <= SPAN_STILL_G:
                 self._settle(tg)
@@ -1203,19 +1266,15 @@ class App(tk.Tk):
         self.cfg = load_cfg()
         self.eng = Steering()
         self.eng.set_weights(self.cfg["wx"], self.cfg["wy"], self.cfg["wz"])
-        # 量程比例**不再从配置恢复**。
-        # 陀螺角速度现在取三轴模长（与转轴估计解耦），增益按定义就是 1.0，
-        # 只需要补偿陀螺本身的刻度误差（规格 ±2%）。配置里存着的 0.882
-        # 是旧版本学出来的脏值，它会带来两个后果：每次转动积分都少 12%，
-        # 重力融合又要一路把它补回来 —— 读数速度忽快忽慢，手感就是一顿
-        # 一顿的。实测同一段日志里「Δ重力角 / Δ积分」= 0.99~1.02，说明
-        # 真实比例就是 1.0。所以每次启动都从 1.0 开始，由 _settle 在
-        # 静止点上小幅精修（窗口已收窄到 0.94~1.06）。
-        self.eng.scale = 1.0
-        self.eng.scale0 = 1.0
-        # 标不标 ±90° 都不影响读数准确度（绝对角由重力给），这个标记只用来
-        # 决定界面提不提示。
-        self.eng.auto_span = True
+        # 量程比例：标定算的是**陀螺刻度误差**（硬件属性），跨会话有效，
+        # 所以上次标定成功的结果要接着用。但只接受 0.92~1.08：旧版本曾
+        # 把 0.882 这类学歪的值写进配置，那是「积分少走 12%、再让融合
+        # 一路补」，读数速度忽快忽慢的根源，必须挡在门外。
+        sc = float(self.cfg.get("scale") or 1.0)
+        self.eng.scale = sc if 0.92 <= abs(sc) <= 1.08 else 1.0
+        self.eng.scale0 = self.eng.scale
+        # 标记只决定界面提示「还没标过」，不影响读数（绝对角由重力给）。
+        self.eng.auto_span = abs(self.eng.scale - 1.0) < 5e-3
         # 注意：raw 每次启动都从 0 开始积分，所以 origin 也必须是 0。
         # 若沿用上次保存的 origin，一开机就会显示一个很大的角度
         # （实测出现 -428°）。origin 只在本次会话的「标定 0°」时确定。
@@ -1446,16 +1505,24 @@ class App(tk.Tk):
             if eng.span_overshoot:
                 self._status("标定点距 0° 超过一圈，量程未更新；"
                              "请确认只转了 90° 再重新标定", ERR)
+            elif eng.span_unreliable:
+                self._status("测不出这次转了多少度（多半是转轴与重力几乎"
+                             "平行）。请换个摆放角度重新标定", ERR)
+            elif eng.span_short:
+                self._status("位移不到 40°，不算数。请先标 0°，"
+                             "真的把方向盘转 90° 再点「标 +90°」", ERR)
             elif eng.marks_done == 1:
                 self._status("再转到 +90° 或 -90° 点对应按钮", WARN)
             else:
                 self._status("与 0° 的位移太小，请确认真的转到了 ±90°", ERR)
         else:
+            msg = "标定完成：实测转了 %.1f°，量程 ×%.4f" % (eng.theta_plus, eng.scale)
+            if abs(eng.theta_plus - 90.0) > 8.0:
+                msg += "（不是标准 90°，已按实际角度折算）"
             if eng.span_overshoot:
-                self._status("标定完成，量程 ×%.4f；但位移超过一圈，"
-                             "确认真的只转了 90°？" % eng.scale, WARN)
+                self._status(msg + "；但位移超过一圈，确认真的只转了 90°？", WARN)
             else:
-                self._status("标定完成，量程 ×%.4f" % eng.scale, OK)
+                self._status(msg, OK)
 
     def _apply_one(self, key: str, fmt) -> None:
         try:
