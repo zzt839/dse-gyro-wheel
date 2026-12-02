@@ -20,3 +20,6 @@ _old/
 config.json
 live.csv
 *.log
+
+# 分析用日志快照
+_snap*.csv
