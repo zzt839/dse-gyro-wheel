@@ -32,6 +32,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import dse_hid
+import mouse_out
 import vjoy_out
 
 # ---------------------------------------------------------------- 常量
@@ -296,6 +297,11 @@ DEFAULTS = {
     "wz": 0.2,            # 转轴权重（Z 辅助）
     "invert": False,
     "vjoy_id": 1,
+    # 触摸板 → 系统鼠标：手指滑动移指针，按下触摸板 = 左键。
+    # 相对位移（不是绝对映射），1.5 倍意味着滑过整块板，指针走 1.5 屏。
+    # 默认开：不碰触摸板时它什么都不做，误操作风险只在「按下」那一下。
+    "mouse": True,
+    "mouse_gain": 1.5,
     "scale": 1.0,
     "origin": 0.0,
 }
@@ -1001,6 +1007,8 @@ class Reader:
             "calib": 0.0, "calibrated": False, "still": False, "ref": False,
             "plane": True,
             "gyro": (0.0, 0.0, 0.0), "accel": (0.0, 0.0, 0.0),
+            "touch": False, "touch_down": False, "touch_xy": (0, 0),
+            "mouse": True, "mouse_ok": True,
             "scale": 1.0, "origin": 0.0, "vjoy_ok": False,
             "vjoy_msg": "—",
         }
@@ -1010,6 +1018,7 @@ class Reader:
         self._smooth = 0.0
         self._prev_now = None
         self._d_lp = 0.0               # 输出落后读数的低通（判断真慢转）
+        self._mouse = mouse_out.MouseOut()
         self._log = None
         self._log_n = 0
         self._run = False
@@ -1029,6 +1038,11 @@ class Reader:
         self._run = False
         if self._thread:
             self._thread.join(timeout=1.5)
+        # 必须先松左键：程序退出时如果鼠标还按着，之后桌面上点哪儿都是拖拽
+        try:
+            self._mouse.release()
+        except Exception:
+            pass
         if self._vjoy:
             try:
                 self._vjoy.center_all()
@@ -1043,6 +1057,14 @@ class Reader:
                 pass
             self._log = None
         self._set(status="已停止", status_color=DIM)
+
+    def mouse_release(self) -> None:
+        """界面上关掉鼠标映射时立刻调用：松左键、清累计位移。"""
+        try:
+            self._mouse.release()
+            self._mouse.reset()
+        except Exception:
+            pass
 
     def command(self, name: str) -> None:
         self._q.put(name)
@@ -1174,6 +1196,10 @@ class Reader:
                 if self._vjoy:
                     self._vjoy.set_steering(out)
 
+                # ---- 触摸板 → 系统鼠标 ----
+                use_mouse = bool(cfg.get("mouse", True))
+                self._mouse_step(st, dt, cfg, use_mouse)
+
                 if st.battery:
                     battery = st.battery
                 span = now - last_hz
@@ -1199,6 +1225,9 @@ class Reader:
                           plane=self.eng.g_ref is None or self.eng._u is not None,
                           gyro=(st.gyro_x, st.gyro_y, st.gyro_z),
                           accel=(st.accel_x, st.accel_y, st.accel_z),
+                          touch=st.touch_active, touch_down=st.touchpad_click,
+                          touch_xy=(st.touch_x, st.touch_y),
+                          mouse=use_mouse, mouse_ok=self._mouse.ok,
                           scale=self.eng.scale, origin=self.eng.origin)
         except Exception as e:
             self._set(status="出错：%s: %s" % (type(e).__name__, e),
@@ -1285,6 +1314,21 @@ class Reader:
                       vjoy_ok=False, vjoy_msg=str(e))
             return False
 
+    def _mouse_step(self, st, dt: float, cfg: dict, use_mouse: bool) -> None:
+        """触摸板 → 系统鼠标。
+
+        关掉开关时必须松左键并清掉累计位移，否则再打开的那一下会把
+        「关掉期间挪动的手指」当成一次大位移，指针直接飞到屏幕角上。
+        """
+        mo = self._mouse
+        if not use_mouse or not mo.ok:
+            if mo.down:
+                mo.release()
+            if not use_mouse:
+                mo.reset()
+            return
+        mo.feed(st, dt, float(cfg.get("mouse_gain", 1.5)))
+
     def _drain(self) -> None:
         while True:
             try:
@@ -1317,8 +1361,8 @@ class App(tk.Tk):
         super().__init__()
         self.title("DSE 方向盘 · 陀螺仪映射")
         self.configure(bg=BG)
-        self.geometry("880x700")
-        self.minsize(820, 660)
+        self.geometry("880x820")
+        self.minsize(820, 760)
 
         self.cfg = load_cfg()
         self.eng = Steering()
@@ -1411,6 +1455,8 @@ class App(tk.Tk):
         self.v_hz = self._kv(f, "报告率")
         self.v_bat = self._kv(f, "电池")
         self.v_vj = self._kv(f, "vJoy")
+        # 鼠标：能看到触点坐标才能判断「触摸板到底读没读到」
+        self.v_mouse = self._kv(f, "鼠标")
 
     def _build_live(self, parent) -> None:
         f = self._card(parent, "实时", 0, 1, padx=(5, 0))
@@ -1482,6 +1528,8 @@ class App(tk.Tk):
             ("X 轴权重", "wx", 0.0, 2.0, 0.05, "%.2f", "辅助"),
             ("Y 轴权重", "wy", 0.0, 2.0, 0.05, "%.2f", "主轴"),
             ("Z 轴权重", "wz", 0.0, 2.0, 0.05, "%.2f", "辅助"),
+            ("鼠标倍率", "mouse_gain", 0.3, 5.0, 0.1, "%.1f",
+             "触摸板滑过整块 = 指针走几屏"),
             ("vJoy ID", "vjoy_id", 1, 16, 1, "%d", "虚拟设备号"),
         ]
 
@@ -1522,6 +1570,25 @@ class App(tk.Tk):
         ttk.Button(line, text="确认", width=5,
                    command=lambda: self._apply_one("invert", None)
                    ).pack(side="left", padx=(4, 0))
+
+        # 触摸板 → 鼠标：开关，点一下立即生效，不需要确认
+        r, c = divmod(len(specs) + 1, 2)
+        box = ttk.Frame(grid, style="Card.TFrame")
+        box.grid(row=r, column=c, sticky="w", padx=(0, 24), pady=4)
+        ttk.Label(box, text="触摸板", style="Key.TLabel",
+                  width=11).pack(anchor="w")
+        line = ttk.Frame(box, style="Card.TFrame")
+        line.pack(anchor="w")
+        self.var["mouse"] = tk.BooleanVar(
+            value=bool(self.cfg.get("mouse", True)))
+        # 和「板机」那次一样：clam 主题勾选框选中/未选中几乎一样，
+        # 把状态直接写进文字。
+        self.chk_mouse = ttk.Checkbutton(
+            line, text=self._mouse_text(), variable=self.var["mouse"],
+            command=self._toggle_mouse)
+        self.chk_mouse.pack(side="left")
+        ttk.Label(box, text="滑动移指针，按下触摸板 = 鼠标左键",
+                  style="Dim.TLabel", font=FONT_SM).pack(anchor="w")
 
     # -- 动作 ---------------------------------------------------------
     def _start(self) -> None:
@@ -1612,6 +1679,26 @@ class App(tk.Tk):
     def _status(self, text: str, color: str = FG) -> None:
         self.status.set(text)
 
+    def _mouse_text(self) -> str:
+        on = bool(self.cfg.get("mouse", True))
+        return "触摸板 → 鼠标   【%s】" % ("开" if on else "关")
+
+    def _toggle_mouse(self) -> None:
+        on = bool(self.var["mouse"].get())
+        self.cfg["mouse"] = on
+        save_cfg(self.cfg)
+        try:
+            self.chk_mouse.configure(text=self._mouse_text())
+        except Exception:
+            pass
+        if not on:
+            # 关掉时立刻松左键，不等采集线程下一帧：万一这一下正按着，
+            # 用户去点桌面就会变成拖拽。
+            self.reader.mouse_release()
+        self._status("触摸板 → 鼠标：" +
+                     ("开（滑动移指针，按下 = 左键）" if on else "关"),
+                     OK if on else DIM)
+
     # -- 刷新 ---------------------------------------------------------
     def _tick(self) -> None:
         try:
@@ -1634,6 +1721,22 @@ class App(tk.Tk):
         self.v_vj.configure(
             text=str(s.get("vjoy_msg") or "—")[:40],
             foreground=OK if s.get("vjoy_ok") else WARN)
+        # 鼠标：这里要能看到坐标，否则「触摸板没反应」时分不清是没读到触点
+        # 还是映射没生效。开关看 cfg（与采集线程共用，点了立刻一致），
+        # 不用等下一帧 snap。
+        if not self.cfg.get("mouse", True):
+            self.v_mouse.configure(text="已关闭", foreground=DIM)
+        elif not s.get("mouse_ok", True):
+            self.v_mouse.configure(text="不可用（SendInput 失败）",
+                                   foreground=ERR)
+        elif s.get("touch_down"):
+            self.v_mouse.configure(text="按下 · 左键", foreground=ACCENT)
+        elif s.get("touch"):
+            tx, ty = s.get("touch_xy", (0, 0))
+            self.v_mouse.configure(text="滑动 X %d  Y %d" % (tx, ty),
+                                   foreground=OK)
+        else:
+            self.v_mouse.configure(text="待机（手指离开触摸板）", foreground=FG)
         # vJoy 未就绪时把完整原因显示到状态栏（行内会被截断）；
         # 恢复正常后要把残留的提示清掉，否则会一直停在「未就绪」。
         if not s.get("vjoy_ok"):

@@ -60,6 +60,17 @@ SONY_VID = 0x054C
 PID_DUALSENSE = 0x0CE6
 PID_DUALSENSE_EDGE = 0x0DF2
 
+# 按键位（把 offset 8 起的 4 字节按小端读成 u32 后的位）
+# 低 4 位是十字键（0..7 方向，8 = 松开），其余是「按下置位」。
+# 注意这不是简单的「第 n 个按键 = bit n」：DS4/DS5 把十字键塞在低半字节里，
+# 所以后面全都偏了。实测静置时整字段 = 0x000008（半个字节就是十字键松开）。
+BTN_MASK_FACE = 0x00F0       # 0x10 方 0x20 叉 0x40 圈 0x80 三角
+BTN_MASK_SHOULDER = 0x0F00   # 0x100 L1 0x200 R1 0x400 L2 0x800 R2
+BTN_MASK_SYSTEM = 0xF000     # 0x1000 share 0x2000 options 0x4000 L3 0x8000 R3
+BTN_PS = 0x010000
+BTN_TOUCHPAD = 0x020000      # 触摸板下压（不是轻触）
+BTN_MUTE = 0x040000
+
 HID_DEVICE_CLASS_GUID = "{4d1e55b2-f16f-11cf-88cb-001111000030}"
 _DEVCLASS_KEY = (r"SYSTEM\CurrentControlSet\Control\DeviceClasses"
                  "\\" + HID_DEVICE_CLASS_GUID)
@@ -191,6 +202,14 @@ class InputState:
     r2: int = 0
     # 按键位图（DualSense 标准布局，与 DS4 一致）
     buttons: int = 0
+    # 触摸板（电容式，最多两点，物理分辨率 1920x1080）
+    touch_active: bool = False
+    touch_id: int = 0
+    touch_x: int = 0
+    touch_y: int = 0
+    touch2_active: bool = False
+    touch2_x: int = 0
+    touch2_y: int = 0
     # 传感器（原始 s16，单位约 1024/°/s 与 8192/g）
     gyro_x: int = 0
     gyro_y: int = 0
@@ -201,6 +220,20 @@ class InputState:
     sensor_timestamp: int = 0
     battery: int = 0
     timestamp_ns: int = 0
+
+    @property
+    def touchpad_click(self) -> bool:
+        """触摸板被物理下压。"""
+        return bool(self.buttons & BTN_TOUCHPAD)
+
+
+def _touch_point(buf: bytes, i: int) -> tuple[bool, int, int, int]:
+    """解析一个触摸点，返回 (是否有手指, tracking id, x, y)。"""
+    b0, b1, b2, b3 = buf[i], buf[i + 1], buf[i + 2], buf[i + 3]
+    active = not (b0 & 0x80)
+    x = ((b2 & 0x0F) << 8) | b1
+    y = (b3 << 4) | (b2 >> 4)
+    return active, b0 & 0x7F, x, y
 
 
 class DualSense:
@@ -325,6 +358,18 @@ class DualSense:
         st.l2 = data[off + 5]
         st.r2 = data[off + 6]
         st.buttons = struct.unpack_from("<I", data, off + 8)[0] & 0xFFFF
+
+        # 触摸板：payload 33 起两个触点，每个 4 字节
+        #   [0] bit7 = 1 表示这一路没有手指，bit0-6 = tracking id
+        #   [1] x 低 8 位
+        #   [2] 高 4 位 = y 低 4 位，低 4 位 = x 高 4 位
+        #   [3] y 高 8 位
+        tp = off + 33
+        if n >= tp + 8:
+            (st.touch_active, st.touch_id,
+             st.touch_x, st.touch_y) = _touch_point(data, tp)
+            (st.touch2_active, _, st.touch2_x,
+             st.touch2_y) = _touch_point(data, tp + 4)
 
         # 传感器区：USB 在 offset 16，蓝牙在 offset 17（相对 payload 起点）
         sen = off + 16

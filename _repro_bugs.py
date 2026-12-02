@@ -8,10 +8,13 @@
 
 每个场景都打印实测值 + 通过/失败，失败会体现在末尾的统计里。
 """
+import ctypes
 import math
 import random
+from types import SimpleNamespace
 
-from app import Steering, GYRO_SCALE, _cross, _norm, _dot
+import mouse_out
+from app import Steering, Reader, GYRO_SCALE, _cross, _norm, _dot
 
 TRUE_AXIS = _norm((0.15, 1.0, -0.12))
 G0 = _norm((-0.20, 0.46, -0.86))
@@ -427,6 +430,81 @@ for tgt in (450, -450, 0):
     print("    目标 %+5d°  实测 %+8.2f°  误差 %6.2f°" % (tgt, e.angle(), err))
 check("Q 多圈不打转", bad < 2.0 and mx < 4.0,
       "回中最大偏 %.2f°，定位最大误差 %.2f°" % (bad, mx))
+
+print()
+print("=" * 72)
+print("场景 S：触摸板 → 鼠标")
+print("       相对位移（不是绝对映射）、重新落指不跳、按下才点左键、")
+print("       关掉开关必须把左键松开（否则桌面上点哪儿都是拖拽）。")
+print("=" * 72)
+
+
+class FakeUser32:
+    """记录 SendInput 调用，不碰真实光标。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def SendInput(self, n, ptr, size):
+        inp = ctypes.cast(ptr, ctypes.POINTER(mouse_out._INPUT)).contents
+        m = inp.u.mi
+        self.calls.append((m.dwFlags, m.dx, m.dy))
+        return 1
+
+
+def tf(x, y, click=False, active=True, tid=9):
+    return SimpleNamespace(touch_active=active, touch_id=tid,
+                           touch_x=x, touch_y=y, touchpad_click=click)
+
+
+def moves(calls):
+    return [(dx, dy) for f, dx, dy in calls
+            if f == mouse_out.MOUSEEVENTF_MOVE]
+
+
+u32 = FakeUser32()
+mo = mouse_out.MouseOut(user32=u32)
+for i in range(101):
+    mo.feed(tf(200 + i * 2, 500), 0.001, 1.5)
+total = sum(dx for dx, _ in moves(u32.calls))
+check("S 相对位移", 230 <= total <= 292,
+      "手指滑 200 单位 → 指针 %d px（倍率 1.5，理论 300）" % total)
+
+# 抬手 → 在板上另一头重新落指：不能把这段距离算成位移
+u32.calls.clear()
+mo.feed(tf(0, 0, active=False), 0.001, 1.5)
+for _ in range(5):
+    mo.feed(tf(1800, 900), 0.001, 1.5)
+jump = sum(abs(dx) + abs(dy) for dx, dy in moves(u32.calls))
+check("S 重新落指不跳", jump <= 2, "远距落点产生位移 %d px" % jump)
+
+# 按住不放只发一次 DOWN；松开才发 UP
+u32.calls.clear()
+mo.feed(tf(1800, 900, True), 0.001, 1.5)
+mo.feed(tf(1800, 900, True), 0.001, 1.5)
+downs = [c for c in u32.calls if c[0] == mouse_out.MOUSEEVENTF_LEFTDOWN]
+check("S 按住只发一次", len(downs) == 1, "连按 2 帧 → %d 次 LEFT DOWN" % len(downs))
+mo.feed(tf(1800, 900, False), 0.001, 1.5)
+ups = [c for c in u32.calls if c[0] == mouse_out.MOUSEEVENTF_LEFTUP]
+check("S 松开发 UP", len(ups) == 1, "%d 次 LEFT UP" % len(ups))
+
+# 已经不按了再 release 一次：不该多发（避免把别人的按键状态改掉）
+u32.calls.clear()
+mo.release()
+check("S 重复松键无害", len(u32.calls) == 0,
+      "未按下时 release → %d 次发送" % len(u32.calls))
+
+# 关开关：必须当场松键并清掉位置缓存
+r = Reader(Steering())
+u32b = FakeUser32()
+r._mouse = mouse_out.MouseOut(user32=u32b)
+r._mouse.feed(tf(500, 500, True), 0.001, 1.5)
+was_down = r._mouse.down
+r._mouse_step(tf(500, 500, True), 0.001, {"mouse": False}, False)
+check("S 关开关松键", was_down and not r._mouse.down
+      and r._mouse._last is None,
+      "关掉前按下=%s → 关掉后 down=%s、位置缓存已清"
+      % (was_down, r._mouse.down))
 
 print()
 print("=" * 72)
