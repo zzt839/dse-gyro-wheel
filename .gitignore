@@ -21,8 +21,9 @@ config.json
 live.csv
 *.log
 
-# 分析用日志快照
-_snap*.csv
+# 分析用日志快照与调参脚本（只在本机排查时用）
+*snap*.csv
+_tune*.py
 
 # 本机代理对 github.com 不通时的备用推送脚本（走 REST API，不入库）
 _push_api.py
