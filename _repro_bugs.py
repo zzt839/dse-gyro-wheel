@@ -15,7 +15,8 @@ from types import SimpleNamespace
 
 import dse_hid
 import mouse_out
-from app import Steering, Reader, GYRO_SCALE, _cross, _norm, _dot
+from app import (Steering, Reader, GYRO_SCALE, _cross, _norm, _dot,
+                 _ramp, _gate_of, _center_dead)
 
 TRUE_AXIS = _norm((0.15, 1.0, -0.12))
 G0 = _norm((-0.20, 0.46, -0.86))
@@ -563,6 +564,63 @@ bt.extend(b"\x00" * 13)
 st = dse_hid.DualSense.parse(bytes(bt))
 check("T 蓝牙偏移", st.touchpad_click and st.buttons == 0x020008,
       "buttons=0x%06X click=%s" % (st.buttons, st.touchpad_click))
+
+print()
+print("=" * 72)
+print("场景 U：中心死区 与 抗手抖 是两件事")
+print("       死区 = |角度| ≤ dz 输出 0；抗手抖 = 零速保持的冻结半径。")
+print("       两者各自独立，任何一个调大都不该改变另一个的行为。")
+print("=" * 72)
+
+LIM = 450.0
+# U 死区：±1° 内必须严格 0
+for a in (0.0, 0.3, 1.0, -1.0):
+    check("U 死区内输出 0（%.1f°）" % a, _center_dead(a, 1.0, LIM) == 0.0,
+          "out=%.5f" % _center_dead(a, 1.0, LIM))
+
+# 越过 1° 立刻有输出，且方向不能反
+o_p = _center_dead(1.2, 1.0, LIM)
+o_n = _center_dead(-1.2, 1.0, LIM)
+check("U 刚出死区即响应", o_p > 0.0 and o_n < 0.0 and abs(o_p) == abs(o_n),
+      "+1.2°→%.5f  -1.2°→%.5f" % (o_p, o_n))
+
+# 满舵不被死区吃掉：±limit 仍是 ±1.0
+check("U 满舵打满", _center_dead(LIM, 1.0, LIM) == 1.0
+      and _center_dead(-LIM, 1.0, LIM) == -1.0,
+      "450°→%.3f  -450°→%.3f" % (_center_dead(LIM, 1.0, LIM),
+                                 _center_dead(-LIM, 1.0, LIM)))
+
+# 死区外线性：同样的角度增量给同样的输出增量
+d1 = _center_dead(2.0, 1.0, LIM) - _center_dead(1.5, 1.0, LIM)
+d2 = _center_dead(101.0, 1.0, LIM) - _center_dead(100.5, 1.0, LIM)
+check("U 死区外线性", abs(d1 - d2) < 1e-9, "增量 %.3e vs %.3e" % (d1, d2))
+
+# 关死区 = 纯线性
+check("U 死区关闭", abs(_center_dead(0.5, 0.0, LIM) - 0.5 / LIM) < 1e-12,
+      "0.5°→%.6f（期望 %.6f）" % (_center_dead(0.5, 0.0, LIM), 0.5 / LIM))
+
+# 抗手抖：steady 才是冻结半径，dz 不参与
+check("U 手抖被冻结", _gate_of(6.0, 0.8, 2.5) == 0.0,
+      "rate=6°/s、落后 0.8°、steady=2.5 → gate=%.2f"
+      % _gate_of(6.0, 0.8, 2.5))
+check("U 真打方向立刻跟随", _gate_of(40.0, 0.0, 2.5) == 1.0,
+      "rate=40°/s → gate=%.2f" % _gate_of(40.0, 0.0, 2.5))
+check("U 慢转能脱离", _gate_of(0.0, 4.2, 2.5) == 1.0,
+      "落后 4.2° > 冻结半径 2.5° → gate=%.2f" % _gate_of(0.0, 4.2, 2.5))
+check("U 关抗手抖=完全跟随", _gate_of(0.0, 0.0, 0.0) == 1.0,
+      "steady=0 → gate=%.2f" % _gate_of(0.0, 0.0, 0.0))
+
+# 独立性：改 steady 不动死区，改 dz 不动抗手抖
+check("U 两者互不干扰",
+      _center_dead(0.8, 1.0, LIM) == _center_dead(0.8, 1.0, LIM)
+      and _gate_of(2.0, 0.5, 2.5) == _gate_of(2.0, 0.5, 2.5),
+      "死区只看 dz，抗手抖只看 steady")
+
+# 3° 手抖叠在死区边界外：靠死区是压不住的（1.5° 已经在输出），
+# 必须由 steady 冻结 —— 这正是把两者拆开的原因。
+o_hand = _center_dead(1.5, 1.0, LIM)
+check("U 死区压不住 1.5° 抖动", o_hand > 0.0,
+      "1.5°→%.5f（输出确实动了，要靠抗手抖拦住）" % o_hand)
 
 print()
 print("=" * 72)

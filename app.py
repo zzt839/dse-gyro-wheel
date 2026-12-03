@@ -198,6 +198,35 @@ def _ramp(x: float, lo: float, hi: float) -> float:
     return u * u * (3.0 - 2.0 * u)
 
 
+def _gate_of(rate, d_lp, sz: float) -> float:
+    """抗手抖的跟随系数：0 = 冻结输出，1 = 完全跟随。
+
+    两条判据取较大者：
+      · 瞬时转速够大（真在打方向）→ 立刻跟随，不能有延迟；
+      · 输出持续偏离读数（真在慢转）→ 放开，不会卡死。
+    手抖瞬时转速 5~7.5°/s，够不到 OPEN_RATE_LO；零均值往复也让 d_lp
+    长不起来，于是两条都判 0 ⇒ 冻结。sz 是冻结半径（度）。
+    """
+    if sz <= 1e-6:
+        return 1.0
+    return max(_ramp(abs(rate or 0.0), OPEN_RATE_LO, OPEN_RATE_HI),
+               _ramp(abs(d_lp), sz * 0.67, sz * 1.67))
+
+
+def _center_dead(ang: float, dz: float, limit: float) -> float:
+    """中心死区 + 归一化输出：|ang| ≤ dz 输出 0，超出后线性接满舵。
+
+    去掉 dz 再按 (limit-dz) 归一，满舵仍是 ±1.0；如果改成整体缩放
+    ang/limit 再压死区，锁到锁就打不满。
+    """
+    if dz > 1e-6 and limit > dz:
+        if abs(ang) <= dz:
+            return 0.0
+        v = math.copysign((abs(ang) - dz) / (limit - dz), ang)
+        return max(-1.0, min(1.0, v))
+    return max(-1.0, min(1.0, ang / max(1e-6, limit)))
+
+
 def _dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -288,14 +317,17 @@ def _cfg_file() -> str:
 
 
 DEFAULTS = {
-    "cfg_ver": 5,         # 配置版本：老配置里存着旧默认值，需要迁移
+    "cfg_ver": 6,         # 配置版本：老配置里存着旧默认值，需要迁移
     "limit": 450.0,       # 上限角度（单边）
     "sensitivity": 1.0,
-    # 死区默认 2.5°：现在它的含义是「抗手抖强度」= 冻结半径。
-    # 输出靠「是不是真的在转」判断跟不跟；小于这个半径的往复抖动一律
-    # 不动，实测手扶着时输出峰峰 0.000°（读数本身在抖 0.89°）。
-    # 2.5° 对应 450° 量程的 0.56%，比大多数游戏的输入死区还小。
-    "deadzone": 2.5,
+    # 中心死区：真·死区，和抗手抖是两回事。
+    # |角度| ≤ 1° 一律输出 0，超出后从 0 线性接到满舵（±limit）。
+    # 它只负责「中位附近不输出碎步」，不参与抖动抑制。
+    "deadzone": 1.0,
+    # 抗手抖：零速保持的冻结半径（度）。输出靠「是不是真的在转」判断
+    # 跟不跟；小于这个半径的往复抖动一律不动，实测手扶着时输出峰峰
+    # 0.000°（读数本身在抖 0.89°）。2.5° 对应 450° 量程的 0.56%。
+    "steady": 2.5,
     "wx": 0.2,            # 转轴权重（X 辅助）
     "wy": 1.0,            # 转轴权重（Y 主）
     "wz": 0.2,            # 转轴权重（Z 辅助）
@@ -320,19 +352,26 @@ def load_cfg() -> dict:
             if k in got:
                 cfg[k] = type(DEFAULTS[k])(got[k])
         # 迁移：v3 曾把死区默认值 1.5° 清成 0（当时以为「重力锚定之后
-        # 就不抖了」，实测手扶着还有 1° 上下的往复抖动）。v5 恢复默认值：
-        # 0 和旧的 1.5° 都是历史默认值而不是用户的选择（1.5 在新逻辑下
-        # 冻结半径只有 1.0°，压不住实测的 1.37° 偏移），一律升级到 2.5°。
-        if int(got.get("cfg_ver", 1)) < 5:
-            if cfg["deadzone"] < 2.0:
-                cfg["deadzone"] = float(DEFAULTS["deadzone"])
+        # 就不抖了」，实测手扶着还有 1° 上下的往复抖动）。
+        # v6 起 deadzone 恢复「中心死区」的本义，抗手抖拆到独立的
+        # steady。v5 及以前的 deadzone 值其实是冻结半径（2.5 或用户
+        # 自己调的 4.0），原样搬到 steady，deadzone 归到新默认 1.0，
+        # 否则老配置会把 4.0 当成 ±4° 的中心死区。
+        if int(got.get("cfg_ver", 1)) < 6:
+            if "steady" not in got:
+                # 老配置的 deadzone 就是冻结半径，原值搬到 steady（可以是 0
+                # = 用户主动关掉了抗手抖）；没存过 deadzone 就用默认半径。
+                cfg["steady"] = (float(got["deadzone"])
+                                 if "deadzone" in got
+                                 else float(DEFAULTS["steady"]))
+            cfg["deadzone"] = float(DEFAULTS["deadzone"])
         # 量程一律校验范围。旧版 _solve 在「手没转到位」时会算出
         # 90/Δraw，实测把 -0.0459 写进了配置 —— 负号（反向）+ 只有
         # 4.6% 的增益，等于陀螺积分彻底失效，全靠融合去拽，读数当然
         # 「怎么标都不对」。凡是超出 0.92~1.08 的值一律归位。
         if not (0.92 <= abs(cfg["scale"]) <= 1.08):
             cfg["scale"] = 1.0
-        cfg["cfg_ver"] = 5
+        cfg["cfg_ver"] = 6
     except Exception:
         pass
     return cfg
@@ -1018,7 +1057,7 @@ class Reader:
         }
         self._lock = threading.Lock()
         self._q = queue.Queue()
-        # 输出整形：可选软膝死区 + 一阶低通
+        # 输出整形：抗手抖冻结 + 中心死区 + 一阶低通
         self._smooth = 0.0
         self._prev_now = None
         self._d_lp = 0.0               # 输出落后读数的低通（判断真慢转）
@@ -1140,14 +1179,14 @@ class Reader:
                 cfg = self.cfg
                 ang = self.eng.angle(cfg["invert"])
 
-                # ---- 零速保持：抗手抖 ----
-                # 先说为什么不能用「死区把角度往 0 压」：
-                # 位置压缩只能压住「幅度小于死区」的抖动，而压缩曲线本身
-                # 在边界附近增益会 >1（u³(3-2u) 在 u=0.75 处 1.69，
-                # u²(3-2u) 在 u=0.67 处 1.33）。实测手扶着方向盘时读数在
-                # 1.1~1.9° 之间游走，正好压在边界上，于是 dz=2.0 的输出
-                # 峰峰 1.46° —— 比不开死区的 0.85° 还大。用户的感觉就是
-                # 「抗手抖没用了」，其实是被死区放大了。
+                # ---- 零速保持：抗手抖（和死区是两件事）----
+                # 死区只管「中位附近不输出碎步」，幅度压在死区内的抖动靠
+                # 位置压缩是压不住的：压缩曲线本身在边界附近增益会 >1
+                # （u³(3-2u) 在 u=0.75 处 1.69，u²(3-2u) 在 u=0.67 处 1.33）。
+                # 实测手扶着方向盘时读数在 1.1~1.9° 之间游走，正好压在
+                # 边界上，于是 dz=2.0 的输出峰峰 1.46° —— 比不开死区的
+                # 0.85° 还大。用户的感觉就是「抗手抖没用了」，其实是被
+                # 死区放大了。所以抗手抖单独用 steady（冻结半径）。
                 #
                 # 改成按「是不是真的在转」决定跟不跟，两级判据：
                 #   1) 瞬时转速大（>20°/s）→ 立刻跟随。打方向绝不能有延迟，
@@ -1157,23 +1196,21 @@ class Reader:
                 #      d 会稳定地同向增长。这一条负责低速/慢转，不会卡死。
                 # 两条都不满足就冻结输出 —— 是「一动不动」，不是「变小」，
                 # 所以静止噪声被 100% 拒绝。
-                # 手抖的瞬时转速也能到 5~6°/s，但 20°/s 的开门线足够把它
+                # 手抖的瞬时转速也能到 5~6°/s，但 10°/s 的开门线足够把它
                 # 挡外面；而打完方向松手时转速会立刻掉下来，输出当场冻结，
                 # 不会像「平均转速」那样还要拖 1 秒多。
                 dz = max(0.0, float(cfg["deadzone"]))
+                sz = max(0.0, float(cfg.get("steady", DEFAULTS["steady"])))
                 dt = 0.0 if self._prev_now is None else now - self._prev_now
                 self._prev_now = now
                 d = ang - self._smooth
                 if dt > 0.0:
                     self._d_lp += (d - self._d_lp) * (
                         1.0 - math.exp(-dt / D_ESCAPE_TAU))
-                if dz <= 1e-6:
-                    gate = 1.0                      # 死区关掉 = 完全不抗抖
+                if sz <= 1e-6:
+                    gate = 1.0                      # 抗手抖关掉 = 完全跟随
                 else:
-                    gate = _ramp(abs(self.eng.rate or 0.0),
-                                 OPEN_RATE_LO, OPEN_RATE_HI)
-                    gate = max(gate, _ramp(abs(self._d_lp),
-                                           dz * 0.67, dz * 1.67))
+                    gate = _gate_of(self.eng.rate, self._d_lp, sz)
                 target = self._smooth + d * gate
                 # 滤波只用来去毛刺，不做「慢速强滤」。
                 # 旧版慢转时 τ 会拉到 60 ms：回到中位的最后几度被滤得又软
@@ -1185,18 +1222,20 @@ class Reader:
                     f = min(1.0, rate_abs / 60.0)
                     tau = 0.025 + (0.008 - 0.025) * f
                 k = (1.0 - math.exp(-dt / tau)) if dt > 0.0 else 1.0
-                # 完全跟随（正在打方向）时直通、不留滞后：
+                # 跟随程度越高，滤波越弱，gate=1 时完全直通、不留滞后：
                 # 一阶低通的稳态滞后是 v·τ，181°/s 下有 1.45°。这个滞后
                 # 在停手瞬间会变成「回中差 1.45°」，而且因为差值小于冻结
                 # 半径，之后再也补不回来。直通之后停手时 d≈0，冻结的就是
                 # 准确位置。
-                if gate >= 0.9:
-                    k = 1.0
+                # 用 max 而不是「gate≥0.9 就硬切 1」：硬切会在 gate 0.89→
+                # 0.91 那一步把平滑系数从 0.04 直接拽到 1，读数偏离大时会
+                # 跳几十度（启动时 0 → −46° 的收敛段实测跳了 26°）。
+                k = max(k, gate)
                 self._smooth += (target - self._smooth) * k
                 ang_out = self._smooth
 
                 limit = max(1.0, cfg["limit"] / max(0.05, cfg["sensitivity"]))
-                out = max(-1.0, min(1.0, ang_out / limit))
+                out = _center_dead(ang_out, dz, limit)
                 if self._vjoy:
                     self._vjoy.set_steering(out)
 
@@ -1213,7 +1252,7 @@ class Reader:
                     last_hz = now
 
                 # 显示与日志用 ang（重力解出的真实角，精度 0.01°），
-                # 只有送 vJoy 的 out 才走死区软膝 + 低通。
+                # 只有送 vJoy 的 out 才走抗手抖冻结 + 中心死区 + 低通。
                 # 分开之后：界面读数永远是准确的，手扶着时你会看到它
                 # 在 1.3~1.5° 之间微动，但方向盘并不跟着抖 —— 这才是
                 # 「抗手抖」该有的样子。
@@ -1285,8 +1324,9 @@ class Reader:
             e = self.eng
             bp = (e._bias[0] * e._axis[0] + e._bias[1] * e._axis[1]
                   + e._bias[2] * e._axis[2])
-            # 末列 out 是送进 vJoy 的归一化值（已经过死区软膝与低通）。
-            # 和 angle 分开记，才能事后区分「读数在抖」和「方向盘在抖」。
+            # 末列 out 是送进 vJoy 的归一化值（已经过抗手抖冻结、中心死区
+            # 与低通）。和 angle 分开记，才能事后区分「读数在抖」和
+            # 「方向盘在抖」。
             f.write("%.4f,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%d,%d,%.4f,%.1f,%.5f\n" % (
                 now, st.gyro_x, st.gyro_y, st.gyro_z,
                 st.accel_x, st.accel_y, st.accel_z, ang,
@@ -1609,7 +1649,9 @@ class App(tk.Tk):
             ("灵敏度", "sensitivity", 0.2, 5.0, 0.1, "%.2f",
              "大于 1 更灵敏"),
             ("死区(°)", "deadzone", 0.0, 20.0, 0.5, "%.1f",
-             "中位附近压手抖，越大越稳"),
+             "中心死区，±N° 内输出 0"),
+            ("抗手抖(°)", "steady", 0.0, 20.0, 0.5, "%.1f",
+             "冻结半径，越大越稳"),
             ("X 轴权重", "wx", 0.0, 2.0, 0.05, "%.2f", "辅助"),
             ("Y 轴权重", "wy", 0.0, 2.0, 0.05, "%.2f", "主轴"),
             ("Z 轴权重", "wz", 0.0, 2.0, 0.05, "%.2f", "辅助"),
