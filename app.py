@@ -227,6 +227,20 @@ def _center_dead(ang: float, dz: float, limit: float) -> float:
     return max(-1.0, min(1.0, ang / max(1e-6, limit)))
 
 
+def _output_of(ang, smooth, dz, limit):
+    """输出整形：返回 (out, smooth, in_dead)。
+
+    死区必须看**读数 ang**，不能看抗手抖之后的 smooth —— 这是关键：
+    抗手抖会把 smooth 冻在偏离位置（比如 −7.8°），等手扶回中位时读数
+    已经到 −0.7° 了，若死区拿 smooth 去判，永远判不进死区，输出还挂着
+    −0.0107（＝−4.8°），表现就是「死区好像没有」。
+    进死区时顺手把 smooth 归零，解冻后从 0 开始接，不会从旧值往回爬。
+    """
+    if dz > 1e-6 and abs(ang) <= dz:
+        return 0.0, 0.0, True
+    return _center_dead(smooth, dz, limit), smooth, False
+
+
 def _dot(a, b):
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -1232,10 +1246,13 @@ class Reader:
                 # 跳几十度（启动时 0 → −46° 的收敛段实测跳了 26°）。
                 k = max(k, gate)
                 self._smooth += (target - self._smooth) * k
-                ang_out = self._smooth
 
                 limit = max(1.0, cfg["limit"] / max(0.05, cfg["sensitivity"]))
-                out = _center_dead(ang_out, dz, limit)
+                # 死区看读数 ang（不是 smooth，见 _output_of 的说明）
+                out, self._smooth, in_dead = _output_of(
+                    ang, self._smooth, dz, limit)
+                if in_dead:
+                    self._d_lp = 0.0
                 if self._vjoy:
                     self._vjoy.set_steering(out)
 

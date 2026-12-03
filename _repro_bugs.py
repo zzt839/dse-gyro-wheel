@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import dse_hid
 import mouse_out
 from app import (Steering, Reader, GYRO_SCALE, _cross, _norm, _dot,
-                 _ramp, _gate_of, _center_dead)
+                 _ramp, _gate_of, _center_dead, _output_of)
 
 TRUE_AXIS = _norm((0.15, 1.0, -0.12))
 G0 = _norm((-0.20, 0.46, -0.86))
@@ -621,6 +621,24 @@ check("U 两者互不干扰",
 o_hand = _center_dead(1.5, 1.0, LIM)
 check("U 死区压不住 1.5° 抖动", o_hand > 0.0,
       "1.5°→%.5f（输出确实动了，要靠抗手抖拦住）" % o_hand)
+
+# 实测坑（真机日志复现）：抗手抖把 smooth 冻在 −7.8°，手扶回中位后读数
+# 已经 −0.7°，若死区拿 smooth 判，永远进不了死区 → 输出还挂着 −0.0107。
+# 死区必须看读数，并且进死区时把 smooth 一起归零。
+o_i, sm_i, dead_i = _output_of(-0.7, -7.8, 3.0, LIM)
+check("U 读数回中即归零", dead_i and o_i == 0.0 and sm_i == 0.0,
+      "读数 −0.7°、冻结位置 −7.8°、dz=3 → out=%.5f smooth=%.1f"
+      % (o_i, sm_i))
+
+# 读数还在死区外时，输出仍按抗手抖后的位置算
+o_o, sm_o, dead_o = _output_of(-4.0, -7.8, 3.0, LIM)
+check("U 死区外仍按 smooth", (not dead_o) and sm_o == -7.8
+      and abs(o_o - _center_dead(-7.8, 3.0, LIM)) < 1e-12,
+      "读数 −4°、smooth −7.8° → out=%.5f（死区内？%s）" % (o_o, dead_o))
+
+# 进出死区的连续性：读数刚越界时输出从 0 起，不跳
+o_e, _, _ = _output_of(3.001, 0.0, 3.0, LIM)
+check("U 出死区无台阶", 0.0 <= o_e < 1e-4, "3.001°→%.7f" % o_e)
 
 print()
 print("=" * 72)
